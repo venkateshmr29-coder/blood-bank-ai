@@ -36,3 +36,4 @@ Thumbs.db
 *.log
 run_tunnel.sh
 data/b2.csv
+data/bloodgrid.db

@@ -11,6 +11,11 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from blood_bank_ai.advanced_views import (
+    render_ai_demand_intelligence_page,
+    render_digital_twin_page,
+    render_smart_redistribution_page,
+)
 from blood_bank_ai.compatibility import (
     get_compatibility_matrix_df,
     get_compatible_donors,
@@ -18,6 +23,7 @@ from blood_bank_ai.compatibility import (
     simulate_emergency_allocation,
 )
 from blood_bank_ai.copilot import ask_blood_bank_copilot, PRESET_QUICK_QUESTIONS
+from blood_bank_ai.db import init_db
 from blood_bank_ai.data import (
     add_donor_to_registry,
     add_hospital_request,
@@ -176,20 +182,21 @@ def apply_custom_styles():
 
 def run_dashboard():
     st.set_page_config(
-        page_title="AI Blood Bank Forecasting & Management System",
+        page_title="BloodGrid AI — Intelligent Blood Bank & Emergency Coordination Platform",
         page_icon="🩸",
         layout="wide",
         initial_sidebar_state="expanded",
     )
 
+    init_db()
     apply_custom_styles()
 
     # Title Banner with Academic & Review Metadata
     st.markdown(
         """
         <div class="header-box">
-            <h1>🩸 AI-Driven Blood Bank Demand Forecasting & Inventory Management</h1>
-            <p>Department of CSE (Data Science), Vemana IT • Review 0 Prototype • Multi-Model Machine Learning Time-Series Regressors • Safety Stock & Reorder Point (ROP) Optimization</p>
+            <h1>🩸 BloodGrid AI — Intelligent Blood Bank & Emergency Coordination</h1>
+            <p>AI Demand Intelligence (XGBoost) • Smart Inventory Redistribution (OR-Tools) • Blood Network Digital Twin (SimPy) • Safety Stock & ROP Optimization</p>
             <div class="team-badge">
                 👥 <b>Project Team:</b> Venkatesh M.R (1VI24CD045) • Tejas S (1VI24CD043) • Karthik S (1VI24CD018) | <b>Academic Year:</b> 2026–27
             </div>
@@ -568,11 +575,14 @@ def run_dashboard():
     )
 
     # ==========================================
-    # 12 MAIN NAVIGATION TABS (INCLUDING ADVANCED AI MODULES)
+    # 15 MAIN NAVIGATION TABS (12 EXISTING + 3 BLOODGRID AI MODULES)
     # ==========================================
     (
         tab_studio,
         tab_overview,
+        tab_demand_intel,
+        tab_redistribution,
+        tab_digital_twin,
         tab_copilot,
         tab_forecast,
         tab_network,
@@ -587,6 +597,9 @@ def run_dashboard():
         [
             "⚡ Live Data Studio & Instant AI Output",
             "🩺 Executive Dashboard & Audit Report",
+            "🧠 AI Demand Intelligence",
+            "🚚 Smart Inventory Redistribution",
+            "🧬 Blood Network Digital Twin",
             "🤖 AI Clinical Decision Copilot",
             "🔮 AI Demand Forecasting & Anomalies",
             "🌐 Inter-Hospital Network Rebalancing",
@@ -599,6 +612,28 @@ def run_dashboard():
             "📑 Multi-Group Benchmark",
         ]
     )
+
+    with tab_demand_intel:
+        render_ai_demand_intelligence_page(
+            demand_df=demand_df,
+            inventory_df=inventory_df,
+            hospital_requests_df=st.session_state["hospital_requests"],
+            selected_blood_group=selected_blood_group,
+        )
+
+    with tab_redistribution:
+        render_smart_redistribution_page(
+            demand_df=demand_df,
+            inventory_df=inventory_df,
+            facility_name=facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital",
+        )
+
+    with tab_digital_twin:
+        render_digital_twin_page(
+            demand_df=demand_df,
+            inventory_df=inventory_df,
+            facility_name=facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital",
+        )
 
     # ==========================================
     # TAB 1: LIVE DATA STUDIO & INSTANT AI OUTPUT

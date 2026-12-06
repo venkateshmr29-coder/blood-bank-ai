@@ -14,6 +14,21 @@ from blood_bank_ai.data import (
     load_huggingface_facility_data,
     load_inventory_data,
 )
+from blood_bank_ai.db import (
+    get_audit_events,
+    get_redistribution_decisions,
+    get_simulation_runs,
+    init_db,
+)
+from blood_bank_ai.demand_intelligence import (
+    classify_shortage_risk_4tier,
+    compute_network_demand_intelligence,
+    forecast_group_demand_intelligence,
+)
+from blood_bank_ai.digital_twin import (
+    DIGITAL_TWIN_SCENARIOS,
+    run_digital_twin_simulation,
+)
 from blood_bank_ai.disaster import (
     DISASTER_SCENARIOS,
     get_preset_disaster_scenarios,
@@ -36,6 +51,11 @@ from blood_bank_ai.network import (
     generate_facility_comparison_matrix,
     load_all_facility_snapshots,
     optimize_inter_hospital_transfers,
+)
+from blood_bank_ai.redistribution import (
+    CLINICAL_SAFETY_NOTICE,
+    build_demonstration_network_state,
+    optimize_blood_redistribution,
 )
 from blood_bank_ai.report import generate_audit_report_markdown
 from blood_bank_ai.spoilage import (
@@ -74,4 +94,16 @@ __all__ = [
     "compute_spoilage_risk_matrix",
     "generate_component_batch_breakdown",
     "generate_fefo_dispatch_queue",
+    "init_db",
+    "get_redistribution_decisions",
+    "get_simulation_runs",
+    "get_audit_events",
+    "compute_network_demand_intelligence",
+    "forecast_group_demand_intelligence",
+    "classify_shortage_risk_4tier",
+    "CLINICAL_SAFETY_NOTICE",
+    "build_demonstration_network_state",
+    "optimize_blood_redistribution",
+    "DIGITAL_TWIN_SCENARIOS",
+    "run_digital_twin_simulation",
 ]
