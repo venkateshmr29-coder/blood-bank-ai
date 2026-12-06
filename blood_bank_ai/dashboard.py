@@ -25,6 +25,7 @@ from blood_bank_ai.compatibility import (
 from blood_bank_ai.copilot import ask_blood_bank_copilot, PRESET_QUICK_QUESTIONS
 from blood_bank_ai.db import init_db
 from blood_bank_ai.data import (
+    VALID_BLOOD_GROUPS,
     add_donor_to_registry,
     add_hospital_request,
     generate_sample_donor_registry,
@@ -37,32 +38,36 @@ from blood_bank_ai.data import (
     load_inventory_data,
     parse_pasted_demand_text,
     update_inventory_units,
+    validate_and_load_demand_data,
 )
 from blood_bank_ai.disaster import (
     get_preset_disaster_scenarios,
     simulate_disaster_surge,
 )
 from blood_bank_ai.forecasting import (
-    compute_key_group_forecasts,
     compute_stock_risk_status,
     detect_demand_anomalies,
     evaluate_all_blood_groups,
-    forecast_next_days,
-    forecast_with_confidence_bounds,
     get_feature_importances,
+    get_xgboost_regressor,
     recommend_best_model,
-    train_and_evaluate,
 )
 from blood_bank_ai.inventory import (
     SHELF_LIFE_DAYS,
     compute_inventory_metrics,
     generate_inventory_health_summary,
+    get_inventory_assumptions,
 )
 from blood_bank_ai.network import (
     execute_network_transfer,
     generate_facility_comparison_matrix,
     load_all_facility_snapshots,
     optimize_inter_hospital_transfers,
+)
+from blood_bank_ai.pipeline import (
+    build_core_forecast_state,
+    evaluate_selected_group_models,
+    get_horizon_snapshot,
 )
 from blood_bank_ai.report import (
     calculate_facility_readiness_score,
@@ -94,6 +99,30 @@ def get_cached_hf_data(facility_name: str):
 @st.cache_data
 def get_cached_all_group_benchmark(demand_df):
     return evaluate_all_blood_groups(demand_df)
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_core_pipeline(
+    demand_df: pd.DataFrame,
+    inventory_df: pd.DataFrame,
+    hospital_requests_df: pd.DataFrame,
+    selected_model: str,
+    lead_time: int,
+    service_level: float,
+):
+    return build_core_forecast_state(
+        demand_df=demand_df,
+        inventory_df=inventory_df,
+        hospital_requests_df=hospital_requests_df,
+        selected_model=selected_model,
+        lead_time=lead_time,
+        service_level=service_level,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_selected_eval(demand_df: pd.DataFrame, selected_blood_group: str):
+    return evaluate_selected_group_models(demand_df, selected_blood_group)
 
 
 def apply_custom_styles():
@@ -196,9 +225,9 @@ def run_dashboard():
         """
         <div class="header-box">
             <h1>🩸 BloodGrid AI — Intelligent Blood Bank & Emergency Coordination</h1>
-            <p>AI Demand Intelligence (XGBoost) • Smart Inventory Redistribution (OR-Tools) • Blood Network Digital Twin (SimPy) • Safety Stock & ROP Optimization</p>
+            <p><b>PREDICT → OPTIMIZE → SIMULATE</b> &nbsp;|&nbsp; AI Demand Intelligence (XGBoost &amp; Stacking) • Smart Inventory Redistribution (OR-Tools) • Blood Network Digital Twin (SimPy)</p>
             <div class="team-badge">
-                👥 <b>Project Team:</b> Venkatesh M.R (1VI24CD045) • Tejas S (1VI24CD043) • Karthik S (1VI24CD018) | <b>Academic Year:</b> 2026–27
+                👥 <b>Project Team:</b> Venkatesh M.R (1VI24CD045) • Tejas S (1VI24CD043) • Karthik S (1VI24CD018) | <b>CSE (Data Science) Academic Year:</b> 2026–27
             </div>
             <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
                 <a href="https://venkateshmr29-coder-blood-bank-ai-app-98ipak.streamlit.app" target="_blank" style="background: #2e7d32; color: #ffffff; padding: 4px 12px; border-radius: 6px; text-decoration: none; font-size: 0.82rem; font-weight: 600;">
@@ -211,6 +240,10 @@ def run_dashboard():
         </div>
         """,
         unsafe_allow_html=True,
+    )
+    st.caption(
+        "⚕️ **Academic Notice:** Designed for academic demonstration and research simulation. "
+        "Not intended for clinical patient-care decisions. All recommendations require qualified blood-bank personnel approval."
     )
 
     # Sidebar Controls
@@ -263,18 +296,22 @@ def run_dashboard():
 
         # Initialize or reload session state if source changed or missing
         if ("active_demand_df" not in st.session_state) or (st.session_state.get("current_source_key") != source_key):
+            upload_validation_report = None
             if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)":
                 init_demand, init_inventory = get_cached_hf_data(facility_choice)
+                data_origin_label = f"Real HF Dataset ({facility_choice})"
             elif data_source_mode == "📁 Upload Custom Demand CSV" and uploaded_file is not None:
                 try:
-                    init_demand = load_demand_data(uploaded_file.getvalue())
+                    init_demand, upload_validation_report = validate_and_load_demand_data(uploaded_file.getvalue())
                     init_inventory = load_default_inventory()
+                    data_origin_label = f"Uploaded Custom CSV ({uploaded_file.name})"
                 except Exception as e:
                     st.error(f"Error loading uploaded CSV: {e}")
                     st.stop()
             else:
                 init_demand = load_default_demand()
                 init_inventory = load_default_inventory()
+                data_origin_label = "Synthetic Daily Benchmark"
 
             st.session_state["active_demand_df"] = init_demand.copy()
             st.session_state["active_inventory_df"] = init_inventory.copy()
@@ -282,6 +319,8 @@ def run_dashboard():
             st.session_state["donor_registry"] = generate_sample_donor_registry()
             st.session_state["facility_snapshots"] = load_all_facility_snapshots()
             st.session_state["current_source_key"] = source_key
+            st.session_state["data_origin_label"] = data_origin_label
+            st.session_state["upload_validation_report"] = upload_validation_report
             st.session_state["data_modified"] = False
             st.session_state["last_change_event"] = None
 
@@ -292,9 +331,13 @@ def run_dashboard():
         inventory_df = st.session_state["active_inventory_df"]
 
         if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)":
-            st.success(f"Active HF: **{facility_choice}** ({len(demand_df):,} daily records).")
+            st.success(f"Active HF (Real): **{facility_choice}** ({len(demand_df):,} daily records).")
         elif data_source_mode == "📁 Upload Custom Demand CSV" and uploaded_file is not None:
-            st.success(f"Custom CSV loaded ({len(demand_df):,} daily records).")
+            st.success(f"Uploaded CSV loaded ({len(demand_df):,} valid records).")
+        elif data_source_mode == "📊 Daily Time-Series Benchmark (Synthetic)":
+            st.info(f"Synthetic Benchmark active ({len(demand_df):,} daily records).")
+        else:
+            st.info("Upload a Demand CSV above or switch to a built-in dataset.")
 
         if st.session_state.get("data_modified", False):
             st.info("🟢 **Live Data Mode:** Custom records added/modified in this session.")
@@ -302,7 +345,7 @@ def run_dashboard():
                 if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)":
                     init_demand, init_inventory = get_cached_hf_data(facility_choice)
                 elif data_source_mode == "📁 Upload Custom Demand CSV" and uploaded_file is not None:
-                    init_demand = load_demand_data(uploaded_file.getvalue())
+                    init_demand, _ = validate_and_load_demand_data(uploaded_file.getvalue())
                     init_inventory = load_default_inventory()
                 else:
                     init_demand = load_default_demand()
@@ -390,8 +433,10 @@ def run_dashboard():
             help="Number of days to forecast recursively into the future.",
         )
 
+        _, xgb_label, is_native_xgb = get_xgboost_regressor()
         model_options = [
             "Weighted Ensemble (AI Stacking)",
+            xgb_label,
             "Gradient Boosting",
             "Random Forest",
             "Linear Regression",
@@ -402,7 +447,7 @@ def run_dashboard():
             "Active ML Model",
             model_options,
             index=0,
-            help="Candidate models: AI Weighted Stacking Ensemble, Gradient Boosting, RF, Linear Regression, Ridge, Naive.",
+            help="Candidate models: AI Weighted Stacking Ensemble, XGBoost (or fallback), Gradient Boosting, RF, Linear Regression, Ridge, Naive.",
         )
 
         st.markdown("---")
@@ -416,92 +461,68 @@ def run_dashboard():
         )
 
         st.caption(
-            "📌 **Academic Project Notice:** Designed for Vemana IT CSE (DS) Review 0 demonstration "
-            "and research simulation. Not for clinical patient care decisions."
+            "📌 **Academic Notice:** Designed for academic demonstration and research simulation. "
+            "Not intended for clinical patient-care decisions. All recommendations require qualified blood-bank personnel approval."
         )
+
+    # Display Data Provenance & CSV Validation Summary
+    upload_report = st.session_state.get("upload_validation_report")
+    if upload_report is not None and not upload_report.get("is_clean", True):
+        with st.expander("📋 Uploaded CSV Data Quality & Validation Summary", expanded=True):
+            for w in upload_report["warnings"]:
+                st.warning(f"• {w}")
 
     # Filter data for selected group
     group_df = demand_df[demand_df["blood_group"] == selected_blood_group].sort_values("date").copy()
-    if len(group_df) < 20:
-        st.warning(f"⚠️ Selected blood group {selected_blood_group} has limited historical records ({len(group_df)} rows).")
 
-    # Train and evaluate models with robust safety fallback
-    try:
-        models, features, test, test_predictions, metrics_df = train_and_evaluate(group_df)
-    except Exception as e:
-        models = {}
-        features = group_df.copy()
-        test = group_df.tail(max(1, int(len(group_df) * 0.2))).copy()
-        avg_u = float(group_df["demand_units"].mean()) if not group_df.empty else 10.0
-        test_predictions = {"7-day seasonal naive": np.full(len(test), avg_u)}
-        metrics_df = pd.DataFrame([{
-            "model": "7-day seasonal naive",
-            "MAE (units/day)": round(float(group_df["demand_units"].std() or 2.0), 3),
-            "RMSE (units/day)": round(float(group_df["demand_units"].std() or 2.5), 3),
-            "MAPE (%)": 12.5,
-            "R² Score": 0.05,
-        }])
-        selected_model_name = "7-day seasonal naive"
+    # Centralized Cross-Module Pipeline (single source of truth for ALL tabs, banners, & reports)
+    with st.spinner("Running centralized AI forecasting & inventory intelligence pipeline..."):
+        core_state = get_cached_core_pipeline(
+            demand_df=demand_df,
+            inventory_df=inventory_df,
+            hospital_requests_df=st.session_state["hospital_requests"],
+            selected_model=selected_model_name,
+            lead_time=lead_time,
+            service_level=service_level,
+        )
+        sel_eval = get_cached_selected_eval(demand_df, selected_blood_group)
+        horizon_snap = get_horizon_snapshot(core_state, selected_blood_group, forecast_horizon)
 
-    # Generate forward forecast
+    models = sel_eval["models"]
+    features = sel_eval["features"]
+    train_split_df = sel_eval["train"]
+    val_split_df = sel_eval["val"]
+    test = sel_eval["test"]
+    test_predictions = sel_eval["test_predictions"]
+    metrics_df = sel_eval["metrics_df"]
+    eval_metadata = sel_eval["metadata"]
+
+    if sel_eval.get("limitation_note"):
+        st.warning(f"⚠️ **Dataset Limitation ({selected_blood_group}):** {sel_eval['limitation_note']}")
+    elif eval_metadata.get("reliability_warning"):
+        st.info(f"ℹ️ **Model Reliability Note ({selected_blood_group}):** {eval_metadata['reliability_warning']}")
+
     if selected_model_name in metrics_df["model"].values:
         selected_eval_metrics = metrics_df.set_index("model").loc[selected_model_name]
     else:
         selected_eval_metrics = metrics_df.iloc[0]
-        selected_model_name = selected_eval_metrics["model"]
-    holdout_rmse = float(selected_eval_metrics["RMSE (units/day)"])
 
-    if selected_model_name == "7-day seasonal naive":
-        hist_vals = group_df.sort_values("date")["demand_units"].tolist()
-        naive_forecast = []
-        last_date = group_df["date"].max()
-        confidence_z = {0.90: 1.645, 0.95: 1.960, 0.98: 2.326, 0.99: 2.576}
-        z = confidence_z.get(service_level, 1.96)
-        for i in range(forecast_horizon):
-            cur_date = last_date + pd.Timedelta(days=i + 1)
-            val = hist_vals[-7 + (i % 7)] if len(hist_vals) >= 7 else hist_vals[-1]
-            step_uncertainty = z * holdout_rmse * ((i + 1) * 0.35 + 0.65) ** 0.5
-            naive_forecast.append({
-                "date": cur_date,
-                "predicted_demand_units": int(val),
-                "lower_bound": max(0, int(round(val - step_uncertainty))),
-                "upper_bound": int(round(val + step_uncertainty)),
-            })
-        forecast_df = pd.DataFrame(naive_forecast)
-    else:
-        active_model = models[selected_model_name]
-        forecast_df = forecast_with_confidence_bounds(
-            group_df, active_model, rmse=holdout_rmse, horizon=forecast_horizon, confidence_level=service_level
-        )
-
-    # Current inventory row & calculations
-    inv_row = inventory_df[inventory_df["blood_group"] == selected_blood_group]
-    cur_stock = int(inv_row.iloc[0]["available_units"]) if not inv_row.empty else 0
-    cur_threshold = int(inv_row.iloc[0]["low_stock_threshold"]) if not inv_row.empty else 0
-    cur_expiring = int(inv_row.iloc[0]["units_expiring_soon"]) if not inv_row.empty else 0
-    forecast_sum = int(forecast_df["predicted_demand_units"].sum())
-    projected_gap = cur_stock - forecast_sum
-
-    # Calculate Safety Stock and ROP for active group
-    opt_metrics = compute_inventory_metrics(
-        current_stock=cur_stock,
-        history_demand=group_df["demand_units"],
-        lead_time_days=lead_time,
-        service_level=service_level,
-    )
-    stock_risk = compute_stock_risk_status(
-        current_stock=cur_stock,
-        safety_stock=opt_metrics["safety_stock"],
-        reorder_point=opt_metrics["reorder_point"],
-        forecast_demand=forecast_sum,
-    )
+    # Unpack unified horizon-synchronized predictions & inventory metrics
+    forecast_df = horizon_snap["active_forecast_df"]
+    cur_stock = horizon_snap["active_available_stock"]
+    cur_threshold = horizon_snap["active_threshold"]
+    cur_expiring = horizon_snap["active_expiring"]
+    forecast_sum = horizon_snap["active_forecast_sum"]
+    projected_gap = horizon_snap["active_net_balance"]  # Available Stock - Forecast Demand
+    opt_metrics = horizon_snap["active_opt_metrics"]
+    stock_risk = horizon_snap["active_rop_risk"]
+    key_forecasts = horizon_snap["key_forecasts"]
 
     # ==========================================
     # SLIDE 13 EXPECTED RESULTS TOP BANNER
     # ==========================================
-    st.markdown("### 🎯 Expected Results Forecast Banner (Review 0 Slide 13)")
-    key_forecasts = compute_key_group_forecasts(demand_df, horizon=forecast_horizon)
-    
+    st.markdown(f"### 🎯 Expected Results Forecast Banner (`{selected_model_name}` • {forecast_horizon}-Day Horizon)")
+
     col_k1, col_k2, col_k3, col_k4 = st.columns(4)
     with col_k1:
         st.markdown(
@@ -566,11 +587,13 @@ def run_dashboard():
         delta=stock_risk["badge"],
         delta_color="normal" if stock_risk["level"] == "Normal" else "inverse",
     )
-    r2_score_val = selected_eval_metrics.get("R² Score", 0.0)
-    r2_fmt = f"R²: {r2_score_val:.2f}" if (r2_score_val is not None and not np.isnan(r2_score_val)) else "R²: N/A"
+    mae_val = selected_eval_metrics.get("MAE (units/day)")
+    r2_score_val = selected_eval_metrics.get("R² Score")
+    mae_fmt = f"{float(mae_val):.2f} units" if (mae_val is not None and pd.notna(mae_val)) else "N/A (Rule-Based)"
+    r2_fmt = f"Test R²: {float(r2_score_val):.2f}" if (r2_score_val is not None and pd.notna(r2_score_val)) else "Test R²: N/A"
     c5.metric(
-        f"{selected_model_name} MAE",
-        f"{selected_eval_metrics['MAE (units/day)']:.2f} units",
+        f"{selected_eval_metrics.get('model', selected_model_name)} Test MAE",
+        mae_fmt,
         r2_fmt,
     )
 
@@ -613,26 +636,35 @@ def run_dashboard():
         ]
     )
 
+    active_fac_name = facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital"
+
     with tab_demand_intel:
         render_ai_demand_intelligence_page(
             demand_df=demand_df,
             inventory_df=inventory_df,
             hospital_requests_df=st.session_state["hospital_requests"],
             selected_blood_group=selected_blood_group,
+            forecast_horizon=forecast_horizon,
+            selected_model=selected_model_name,
+            confidence_level=service_level,
+            precomputed_di=core_state["di_result"],
         )
 
     with tab_redistribution:
         render_smart_redistribution_page(
             demand_df=demand_df,
             inventory_df=inventory_df,
-            facility_name=facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital",
+            facility_name=active_fac_name,
+            selected_model=selected_model_name,
+            active_di_result=core_state["di_result"],
         )
 
     with tab_digital_twin:
         render_digital_twin_page(
             demand_df=demand_df,
             inventory_df=inventory_df,
-            facility_name=facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital",
+            facility_name=active_fac_name,
+            selected_model=selected_model_name,
         )
 
     # ==========================================
@@ -903,7 +935,7 @@ def run_dashboard():
                     key=editor_key,
                     column_config={
                         "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD", required=True),
-                        "blood_group": st.column_config.SelectboxColumn("Blood Group", options=available_groups, required=True),
+                        "blood_group": st.column_config.SelectboxColumn("Blood Group", options=list(VALID_BLOOD_GROUPS), required=True),
                         "demand_units": st.column_config.NumberColumn("Demand (Units)", min_value=0, max_value=500, step=1, required=True),
                     },
                 )
@@ -915,7 +947,7 @@ def run_dashboard():
                         edited_df = edited_df.dropna(subset=["date"]).copy()
                         edited_df["date"] = pd.to_datetime(edited_df["date"]).dt.normalize()
                         edited_df["blood_group"] = edited_df["blood_group"].astype(str).str.strip().str.upper()
-                        edited_df = edited_df[edited_df["blood_group"].isin(available_groups)].copy()
+                        edited_df = edited_df[edited_df["blood_group"].isin(VALID_BLOOD_GROUPS)].copy()
                         edited_df["demand_units"] = pd.to_numeric(edited_df["demand_units"], errors="coerce").fillna(0).clip(lower=0)
 
                         if not edited_df.empty:
@@ -1205,7 +1237,12 @@ def run_dashboard():
                     st.rerun()
 
         health_summary_df = generate_inventory_health_summary(
-            inventory_df, demand_df, lead_time_days=lead_time, service_level=service_level
+            inventory_df,
+            demand_df,
+            lead_time_days=lead_time,
+            service_level=service_level,
+            forecast_map=horizon_snap["group_horizon_forecasts"],
+            horizon=forecast_horizon,
         )
         st.dataframe(health_summary_df, use_container_width=True, hide_index=True)
 
@@ -1231,7 +1268,12 @@ def run_dashboard():
                 demand_df=demand_df,
                 metrics_df=metrics_df,
                 key_forecasts=key_forecasts,
-                facility_name=facility_choice if data_source_mode == "🌐 Hugging Face Healthcare Dataset (Real)" else "District Hospital",
+                facility_name=active_fac_name,
+                horizon=forecast_horizon,
+                active_model_name=selected_model_name,
+                group_horizon_forecasts=horizon_snap["group_horizon_forecasts"],
+                redistribution_summary=st.session_state.get("last_redistribution_summary"),
+                simulation_summary=st.session_state.get("last_simulation_summary"),
             )
             st.download_button(
                 label="📥 Download Clinical Audit Report (.md)",
@@ -1290,6 +1332,8 @@ def run_dashboard():
             selected_bg=selected_blood_group,
             lead_time=lead_time,
             service_level=service_level,
+            forecast_map=horizon_snap["group_horizon_forecasts"],
+            horizon=forecast_horizon,
         )
 
         st.markdown("#### 🎯 Clinical Copilot Diagnostic & Operational Guidance")
@@ -1315,18 +1359,36 @@ def run_dashboard():
     with tab_forecast:
         st.subheader(f"🔮 Demand Forecasting Engine — Blood Group {selected_blood_group}")
 
-        best_rec = recommend_best_model(metrics_df)
-        st.info(
-            f"⭐ **AI Top Recommended Model:** **{best_rec['best_model']}** (Holdout MAE: `{best_rec['mae']:.2f}` units/day, RMSE: `{best_rec['rmse']:.2f}`). "
-            f"{best_rec['rationale']}"
-        )
+        if sel_eval["is_ml_model"]:
+            best_rec = recommend_best_model(metrics_df)
+            st.info(
+                f"⭐ **AI Top Recommended Model:** **{best_rec['best_model']}** (Held-Out Test MAE: `{best_rec['mae']:.2f}` units/day, RMSE: `{best_rec['rmse']:.2f}`, R²: `{best_rec['r2']:.2f}`). "
+                f"{best_rec['rationale']}"
+            )
+            st.caption(
+                f"**Chronological Split:** Train `{eval_metadata['train_rows']}` rows ({eval_metadata.get('train_range', '')}) | "
+                f"Validation `{eval_metadata['val_rows']}` rows ({eval_metadata.get('val_range', '')}) | "
+                f"Held-Out Test `{eval_metadata['test_rows']}` rows ({eval_metadata.get('test_range', '')})"
+            )
+            if eval_metadata.get("ensemble_weights"):
+                w_str = " • ".join(f"{k}: `{v*100:.1f}%`" for k, v in eval_metadata["ensemble_weights"].items())
+                st.caption(f"**AI Stacking Weights (Learned on Validation Split):** {w_str}")
+        else:
+            st.warning(f"ℹ️ **Rule-Based Statistical Mode:** {sel_eval.get('limitation_note', 'Insufficient history for ML training.')}")
 
+        tr_mae_v = selected_eval_metrics.get("Train MAE")
+        tr_r2_v = selected_eval_metrics.get("Train R²")
+        te_mae_v = selected_eval_metrics.get("MAE (units/day)")
+        te_rmse_v = selected_eval_metrics.get("RMSE (units/day)")
+        te_mape_v = selected_eval_metrics.get("MAPE (%)")
+        te_r2_v = selected_eval_metrics.get("R² Score")
         st.caption(
             f"Active Model: **{selected_model_name}** | Horizon: **{forecast_horizon} days** | "
-            f"Holdout MAE: **{selected_eval_metrics['MAE (units/day)']}** | "
-            f"Holdout RMSE: **{selected_eval_metrics['RMSE (units/day)']}** | "
-            f"Holdout MAPE: **{selected_eval_metrics['MAPE (%)']}%** | "
-            f"R² Score: **{selected_eval_metrics['R² Score']}**"
+            f"Train MAE / R²: **{tr_mae_v if pd.notna(tr_mae_v) else 'N/A'} / {tr_r2_v if pd.notna(tr_r2_v) else 'N/A'}** | "
+            f"Held-Out Test MAE / RMSE / MAPE / R²: **{te_mae_v if pd.notna(te_mae_v) else 'N/A'} / "
+            f"{te_rmse_v if pd.notna(te_rmse_v) else 'N/A'} / "
+            f"{f'{te_mape_v}%' if pd.notna(te_mape_v) else 'N/A'} / "
+            f"{te_r2_v if pd.notna(te_r2_v) else 'N/A'}**"
         )
 
         with st.expander(f"➕ Quick Insert Observation for {selected_blood_group}", expanded=False):
@@ -1374,28 +1436,23 @@ def run_dashboard():
             st.plotly_chart(fig_hist, use_container_width=True)
 
         with col_fc2:
-            st.markdown("#### 2. Chronological Holdout Backtesting (Actual vs All 5 Models)")
-            comp_df = test[["date", "demand_units"]].rename(columns={"demand_units": "Actual Demand"}).copy()
-            model_names = [
-                "7-day seasonal naive",
-                "Linear Regression",
-                "Random Forest",
-                "Gradient Boosting",
-                "Ridge Regression",
-                "Weighted Ensemble (AI Stacking)",
-            ]
-            for m in model_names:
-                if m in test_predictions:
-                    comp_df[m] = test_predictions[m]
+            st.markdown("#### 2. Chronological Held-Out Test Backtesting (Actual vs All Models)")
+            if not test.empty and test_predictions:
+                comp_df = test[["date", "demand_units"]].rename(columns={"demand_units": "Actual Demand"}).copy()
+                for m_name, preds_arr in test_predictions.items():
+                    if len(preds_arr) == len(comp_df):
+                        comp_df[m_name] = preds_arr
 
-            fig_comp = px.line(
-                comp_df.tail(60),
-                x="date",
-                y=comp_df.columns.drop("date"),
-                title=f"Holdout Backtest Comparison (Last 60 Days of Test Set) — {selected_blood_group}",
-            )
-            fig_comp.update_layout(xaxis_title="Date", yaxis_title="Daily Units", legend_title="Model")
-            st.plotly_chart(fig_comp, use_container_width=True)
+                fig_comp = px.line(
+                    comp_df.tail(60),
+                    x="date",
+                    y=comp_df.columns.drop("date"),
+                    title=f"Held-Out Test Comparison (Last 60 Days of Test Split) — {selected_blood_group}",
+                )
+                fig_comp.update_layout(xaxis_title="Date", yaxis_title="Daily Units", legend_title="Model")
+                st.plotly_chart(fig_comp, use_container_width=True)
+            else:
+                st.info("Insufficient history for ML backtest comparison plot (< 30 daily records).")
 
         col_fc3, col_fc4 = st.columns(2)
         with col_fc3:
@@ -1760,11 +1817,11 @@ def run_dashboard():
             st.latex(r"ROP = (\bar{D} \times L) + SS")
             st.markdown(
                 f"""
-                - **Average Daily Demand ($\bar{{D}}$):** {opt_metrics['avg_daily_demand']} units/day
-                - **Demand Standard Deviation ($\sigma_D$):** {opt_metrics['std_daily_demand']} units
+                - **Average Daily Demand ($\\bar{{D}}$):** {opt_metrics['avg_daily_demand']} units/day
+                - **Demand Standard Deviation ($\\sigma_D$):** {opt_metrics['std_daily_demand']} units
                 - **Replenishment Lead Time ($L$):** {lead_time} days
                 - **Service Level Factor ($Z$ for {int(service_level*100)}%):** {opt_metrics['z_score']}
-                - **Lead Time Demand ($\bar{{D}} \\times L$):** {opt_metrics['lead_time_demand']} units
+                - **Lead Time Demand ($\\bar{{D}} \\times L$):** {opt_metrics['lead_time_demand']} units
                 - **Calculated Safety Stock ($SS$):** **{opt_metrics['safety_stock']} units**
                 - **Calculated Reorder Point ($ROP$):** **{opt_metrics['reorder_point']} units**
                 """
@@ -1786,6 +1843,10 @@ def run_dashboard():
                     f"✅ **Stock Level Adequate:** Current stock ({cur_stock} units) exceeds Reorder Point ({opt_metrics['reorder_point']} units). "
                     "No immediate donation campaign required."
                 )
+
+        with st.expander("📖 Inventory Model Assumptions & Academic Planning Disclaimer", expanded=False):
+            for assumption in get_inventory_assumptions():
+                st.markdown(f"- {assumption}")
 
     # ==========================================
     # TAB 6: EMERGENCY ALLOCATION MATRIX
@@ -1925,8 +1986,8 @@ def run_dashboard():
             st.rerun()
 
         st.markdown("---")
-        st.markdown("#### 2. Centralized Donor Registry & Mobilization Tracker")
-        st.caption("Tracks donor eligibility based on standard 90-day cooldown interval between whole blood donations.")
+        st.markdown("#### 2. Centralized Donor Registry & Mobilization Tracker (Synthetic Demo)")
+        st.caption("Tracks synthetic demonstration donor eligibility based on standard 90-day cooldown interval between whole blood donations.")
         donors_df = st.session_state["donor_registry"]
         st.dataframe(donors_df, use_container_width=True, hide_index=True)
 
@@ -1965,19 +2026,23 @@ def run_dashboard():
     with tab_benchmark:
         st.subheader("📑 Multi-Group Comparative Benchmark & Model Evaluation (Review 0 Slide 8 & 12)")
         st.markdown(
-            "Rigorous benchmark comparing all candidate models (Linear Regression, Random Forest, Gradient Boosting, "
-            "Ridge Regression, and 7-day Seasonal Naive baseline) across all 8 blood groups on chronological holdouts."
+            "Rigorous benchmark comparing all candidate models (Weighted Ensemble, XGBoost / Fallback, Gradient Boosting, "
+            "Random Forest, Ridge Regression, Linear Regression, and 7-day Seasonal Naive baseline) across all 8 blood groups "
+            "on chronological Train / Validation / Held-Out Test splits."
         )
 
         all_group_summary = get_cached_all_group_benchmark(demand_df)
-        st.dataframe(all_group_summary, use_container_width=True, hide_index=True)
+        if all_group_summary.empty:
+            st.info("Insufficient daily records (< 30 rows per group) to compute multi-group ML holdout benchmark.")
+        else:
+            st.dataframe(all_group_summary, use_container_width=True, hide_index=True)
 
         st.markdown("---")
-        st.markdown(f"#### 🧪 Performance Scorecard for Active Blood Group ({selected_blood_group})")
+        st.markdown(f"#### 🧪 Training vs Held-Out Test Scorecard for Active Blood Group ({selected_blood_group})")
         st.dataframe(metrics_df, use_container_width=True, hide_index=True)
         st.caption(
-            "**MAE:** Mean Absolute Error • **RMSE:** Root Mean Squared Error • "
-            "**MAPE:** Mean Absolute Percentage Error • **R²:** Coefficient of Determination"
+            "**Train MAE/RMSE/R²:** In-sample fit on chronological training split • "
+            "**MAE / RMSE / MAPE / R² Score:** Evaluated strictly on unseen chronological held-out test split."
         )
 
 

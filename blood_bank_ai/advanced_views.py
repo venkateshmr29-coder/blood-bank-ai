@@ -5,11 +5,13 @@ Dedicated Streamlit Views for BloodGrid AI Advanced Modules:
 3. Blood Network Digital Twin & Emergency Scenario Simulator (Feature 3)
 """
 
+from typing import Any, Dict, Optional
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from blood_bank_ai.data import update_inventory_units
 from blood_bank_ai.db import (
     clear_redistribution_decisions,
     get_audit_events,
@@ -29,6 +31,7 @@ from blood_bank_ai.digital_twin import (
 from blood_bank_ai.redistribution import (
     CLINICAL_SAFETY_NOTICE,
     COMPONENTS,
+    apply_approved_transfer_to_state,
     build_demonstration_network_state,
     optimize_blood_redistribution,
 )
@@ -49,11 +52,15 @@ def _cached_demand_intelligence(
     demand_df: pd.DataFrame,
     inventory_df: pd.DataFrame,
     hospital_requests_df: pd.DataFrame,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
+    confidence_level: float = 0.95,
 ):
     return compute_network_demand_intelligence(
         demand_df=demand_df,
         inventory_df=inventory_df,
         hospital_requests_df=hospital_requests_df,
+        selected_model=selected_model,
+        confidence_level=confidence_level,
     )
 
 
@@ -63,12 +70,14 @@ def _cached_network_state(
     demand_df: pd.DataFrame,
     facility_name: str,
     include_demo: bool,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
 ):
     return build_demonstration_network_state(
         active_inventory_df=inventory_df,
         active_demand_df=demand_df,
         active_facility_name=facility_name,
         include_demo_hospitals=include_demo,
+        selected_model=selected_model,
     )
 
 
@@ -77,29 +86,48 @@ def render_ai_demand_intelligence_page(
     inventory_df: pd.DataFrame,
     hospital_requests_df: pd.DataFrame,
     selected_blood_group: str,
+    forecast_horizon: int = 7,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
+    confidence_level: float = 0.95,
+    precomputed_di: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Renders Feature 1: AI Blood Shortage Prediction & Demand Intelligence."""
     st.subheader("🧠 AI Demand Intelligence — 7 / 14 / 30-Day Shortage Prediction")
     st.markdown(
-        "Evaluates all 8 blood groups individually by combining **XGBoost Regression** "
-        "(with chronological 80/20 validation against a Historical-Average Baseline), "
-        "current inventory levels, expiring stock, and active hospital requests. "
-        "Falls back transparently to rule-based statistical projection when historical data is limited."
+        f"Evaluates all 8 blood groups individually using **{selected_model}** "
+        "(chronological Train / Validation / Held-Out Test split benchmarked against a Historical-Average Baseline), "
+        "current inventory levels, expiring stock, confidence bounds, and demand anomaly alerts."
     )
 
     if demand_df is None or demand_df.empty:
         st.warning("⚠️ No historical demand dataset is currently loaded. Please load a dataset or add records in Live Data Studio.")
         return
 
-    with st.spinner("Computing 7-, 14-, and 30-day blood group demand intelligence..."):
-        di = _cached_demand_intelligence(
-            demand_df=demand_df,
-            inventory_df=inventory_df,
-            hospital_requests_df=hospital_requests_df,
-        )
+    if precomputed_di is not None:
+        di = precomputed_di
+    else:
+        with st.spinner("Computing 7-, 14-, and 30-day blood group demand intelligence..."):
+            di = _cached_demand_intelligence(
+                demand_df=demand_df,
+                inventory_df=inventory_df,
+                hospital_requests_df=hospital_requests_df,
+                selected_model=selected_model,
+                confidence_level=confidence_level,
+            )
 
-    summary_df = di["summary_df"]
+    summary_df = di["summary_df"].copy()
     risk_counts = di["risk_counts"]
+
+    # Active horizon demand column
+    active_horizon_col = f"{forecast_horizon}-Day Demand"
+    if active_horizon_col not in summary_df.columns:
+        summary_df[active_horizon_col] = [
+            int(round(float(di["group_results"][bg]["forecast_30d_df"].head(forecast_horizon)["predicted_units"].sum())))
+            for bg in summary_df["Blood Group"]
+        ]
+        summary_df[f"{forecast_horizon}-Day Net Balance"] = (
+            summary_df["Available Stock"] - summary_df[active_horizon_col]
+        )
 
     # KPI Banner
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -130,9 +158,9 @@ def render_ai_demand_intelligence_page(
                             <span style="font-size:0.82rem; font-weight:600; color:#444;">Supply: {grp['days_of_supply']}d | Stock: {grp['available_units']}u</span>
                         </div>
                         <div style="font-size:0.86rem; color:#222; margin-top:6px;">
-                            <b>7d:</b> {grp['pred_7d']}u (Net {grp['net_7d']:+d}u) •
-                            <b>14d:</b> {grp['pred_14d']}u (Net {grp['net_14d']:+d}u) •
-                            <b>30d:</b> {grp['pred_30d']}u
+                            <b>7d:</b> {grp['pred_7d']}u (Net {grp['projected_net_7d']:+d}u) •
+                            <b>14d:</b> {grp['pred_14d']}u (Net {grp['projected_net_14d']:+d}u) •
+                            <b>30d:</b> {grp['pred_30d']}u (Net {grp['projected_net_30d']:+d}u)
                         </div>
                         <div style="font-size:0.83rem; color:#333; margin-top:6px;">{grp['explanation']}</div>
                     </div>
@@ -144,15 +172,23 @@ def render_ai_demand_intelligence_page(
 
     # Predicted Demand vs Available Stock Chart
     st.markdown("### 📊 Predicted Demand vs Available Inventory Across All 8 Blood Groups")
-    c_hor, c_view = st.columns([1.2, 2.8])
-    with c_hor:
-        horizon_choice = st.radio(
-            "Select Forecast Horizon for Comparison",
-            ["7-Day", "14-Day", "30-Day"],
-            horizontal=True,
-            key="di_horizon_radio",
-        )
+    horizon_options = ["7-Day", "14-Day", "30-Day"]
     col_map = {"7-Day": "7-Day Demand", "14-Day": "14-Day Demand", "30-Day": "30-Day Demand"}
+    if forecast_horizon not in (7, 14, 30):
+        custom_lbl = f"{forecast_horizon}-Day (Active)"
+        horizon_options = [custom_lbl] + horizon_options
+        col_map[custom_lbl] = active_horizon_col
+        default_idx = 0
+    else:
+        default_idx = {7: 0, 14: 1, 30: 2}[forecast_horizon]
+
+    horizon_choice = st.radio(
+        "Select Forecast Horizon for Comparison",
+        horizon_options,
+        index=default_idx,
+        horizontal=True,
+        key="di_horizon_radio",
+    )
     demand_col = col_map[horizon_choice]
 
     chart_df = summary_df[["Blood Group", "Available Stock", demand_col, "Risk Tier"]].melt(
@@ -183,16 +219,17 @@ def render_ai_demand_intelligence_page(
         "7-Day Demand",
         "14-Day Demand",
         "30-Day Demand",
-        "7-Day Net Gap",
+        "7-Day Net Balance",
         "Days of Supply",
         "Expiring (<3d)",
+        "Anomalies",
         "Shortage Risk",
         "Forecast Engine",
     ]
     st.dataframe(summary_df[display_cols], use_container_width=True, hide_index=True)
 
     # Detailed Explanation & Validation Section
-    st.markdown("### 🔍 Per-Group Trajectory, Model Benchmark & Risk Explanation")
+    st.markdown("### 🔍 Per-Group Trajectory, Confidence Intervals, Model Benchmark & Anomalies")
     focus_bg = st.selectbox(
         "Inspect Blood Group Forecast & Drivers",
         BLOOD_GROUPS,
@@ -200,6 +237,9 @@ def render_ai_demand_intelligence_page(
         key="di_focus_bg",
     )
     grp_res = di["group_results"][focus_bg]
+
+    if grp_res.get("reliability_warning"):
+        st.warning(f"⚠️ **Model Reliability / Dataset Limitation ({focus_bg}):** {grp_res['reliability_warning']}")
 
     c_d1, c_d2 = st.columns([1.6, 1.0])
     with c_d1:
@@ -215,6 +255,29 @@ def render_ai_demand_intelligence_page(
                     name="Historical Demand",
                     line=dict(color="#495057", width=2),
                     marker=dict(size=4),
+                )
+            )
+        if "upper_bound" in fc_df.columns and "lower_bound" in fc_df.columns:
+            fig_traj.add_trace(
+                go.Scatter(
+                    x=fc_df["date"],
+                    y=fc_df["upper_bound"],
+                    mode="lines",
+                    line=dict(width=0),
+                    showlegend=False,
+                    name="Upper Confidence",
+                )
+            )
+            fig_traj.add_trace(
+                go.Scatter(
+                    x=fc_df["date"],
+                    y=fc_df["lower_bound"],
+                    mode="lines",
+                    line=dict(width=0),
+                    fill="tonexty",
+                    fillcolor="rgba(183, 28, 28, 0.14)",
+                    showlegend=True,
+                    name=f"{int(confidence_level * 100)}% Confidence Band",
                 )
             )
         fig_traj.add_trace(
@@ -240,7 +303,7 @@ def render_ai_demand_intelligence_page(
             title=f"30-Day Daily Demand Forecast vs Historical Average — {focus_bg}",
             xaxis_title="Date",
             yaxis_title="Daily Units",
-            height=340,
+            height=350,
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
         st.plotly_chart(fig_traj, use_container_width=True)
@@ -248,20 +311,31 @@ def render_ai_demand_intelligence_page(
     with c_d2:
         st.markdown(f"#### Why `{focus_bg}` is **{grp_res['risk_badge']}**")
         st.info(grp_res["explanation"])
-        st.caption(f"**Engine Note:** {grp_res['method_note']}")
+        st.caption(f"**Validation Note:** {grp_res['method_note']}")
         if grp_res["is_ml_model"]:
             m1, m2 = st.columns(2)
-            m1.metric("ML Holdout MAE", f"{grp_res['ml_mae']:.2f}", f"Base: {grp_res['baseline_mae']:.2f}")
-            m2.metric("ML Holdout RMSE", f"{grp_res['ml_rmse']:.2f}", f"Base: {grp_res['baseline_rmse']:.2f}")
+            m1.metric(
+                "Test MAE (vs Base)",
+                f"{grp_res['ml_mae']:.2f}",
+                f"Train: {grp_res['train_mae']:.2f} | Base: {grp_res['baseline_mae']:.2f}",
+            )
+            m2.metric(
+                "Test RMSE / R²",
+                f"{grp_res['ml_rmse']:.2f}",
+                f"Test R²: {grp_res['ml_r2']:.2f} (Train: {grp_res['train_r2']:.2f})",
+            )
             imp_df = grp_res["feature_importance_df"]
             if not imp_df.empty:
+                imp_col = "Importance (%)" if "Importance (%)" in imp_df.columns else "ImportancePct"
+                if imp_col not in imp_df.columns:
+                    imp_col = "Importance"
                 fig_f = px.bar(
                     imp_df.head(6),
-                    x="Importance",
+                    x=imp_col,
                     y="Feature",
                     orientation="h",
                     title="Top Forecast Signal Drivers",
-                    color="Importance",
+                    color=imp_col,
                     color_continuous_scale="Reds",
                 )
                 fig_f.update_layout(height=210, margin=dict(l=10, r=10, t=35, b=10), yaxis=dict(autorange="reversed"), showlegend=False)
@@ -272,7 +346,12 @@ def render_ai_demand_intelligence_page(
                 "so no ML model accuracy is reported and no metrics are fabricated."
             )
 
-    with st.expander("📐 Chronological Validation Benchmark (ML vs Simple Historical-Average Baseline)", expanded=False):
+    anomalies_df = grp_res.get("anomalies_df", pd.DataFrame())
+    if anomalies_df is not None and not anomalies_df.empty:
+        with st.expander(f"🚨 Demand Anomaly Alerts for {focus_bg} ({len(anomalies_df)} events)", expanded=False):
+            st.dataframe(anomalies_df, use_container_width=True, hide_index=True)
+
+    with st.expander("📐 Chronological Train / Validation / Held-Out Test Benchmark (All 8 Blood Groups)", expanded=False):
         st.dataframe(di["benchmark_df"], use_container_width=True, hide_index=True)
 
 
@@ -280,13 +359,15 @@ def render_smart_redistribution_page(
     demand_df: pd.DataFrame,
     inventory_df: pd.DataFrame,
     facility_name: str,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
+    active_di_result: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Renders Feature 2: Intelligent Blood Inventory Redistribution."""
     st.subheader("🚚 Smart Inventory Redistribution (OR-Tools Optimizer)")
 
     st.warning(f"⚕️ **{CLINICAL_SAFETY_NOTICE}**")
     st.info(
-        "🧪 **Demonstration Multi-Hospital Network Mode:** Combines real Hugging Face facility stock snapshots "
+        "🧪 **Demonstration Multi-Hospital Network Mode:** Combines Hugging Face facility stock snapshots "
         "(`National Blood Centre`, `District Hospital`, `Rural Hospital`) with clearly-labelled **Demonstration Logistics Metadata** "
         "(GPS coordinates, road distances, courier capacities, component shelf-life batches, and 2 specialty demo hospitals)."
     )
@@ -309,18 +390,24 @@ def render_smart_redistribution_page(
     with c_ctrl5:
         user_role = st.selectbox("Active Role", ["Administrator", "Clinical Viewer"], key="rdb_role")
 
-    # Initialize or refresh demonstration network state
-    state_sig = f"{facility_name}|{include_demo}|{len(inventory_df)}|{int(inventory_df['available_units'].sum())}"
+    # Initialize or refresh demonstration network state when upstream data/facility changes
+    # Exclude self-triggered approved-transfer inventory syncs via rdb_internal_sync_sig
+    state_sig = f"{facility_name}|{include_demo}|{selected_model}|{len(inventory_df)}|{int(inventory_df['available_units'].sum())}|{len(demand_df)}"
     opt_sig = f"{state_sig}|{comp_choice}|{min_shelf}|{allow_compat}"
     if (
         "rdb_network_state" not in st.session_state
-        or st.session_state.get("rdb_state_sig") != state_sig
+        or (
+            st.session_state.get("rdb_state_sig") != state_sig
+            and st.session_state.get("rdb_internal_sync_sig") != state_sig
+        )
     ):
-        base_net = _cached_network_state(
-            inventory_df=inventory_df,
-            demand_df=demand_df,
-            facility_name=facility_name,
-            include_demo=include_demo,
+        base_net = build_demonstration_network_state(
+            active_inventory_df=inventory_df,
+            active_demand_df=demand_df,
+            active_facility_name=facility_name,
+            include_demo_hospitals=include_demo,
+            selected_model=selected_model,
+            active_di_result=active_di_result,
         )
         st.session_state["rdb_network_state"] = {
             "hospitals": base_net["hospitals"],
@@ -330,27 +417,36 @@ def render_smart_redistribution_page(
         st.session_state["rdb_state_sig"] = state_sig
         st.session_state.pop("rdb_opt_snapshot", None)
 
-    if st.button("🔄 Reset Demonstration Network & Decision Log", key="rdb_reset_btn"):
-        clear_redistribution_decisions()
-        base_net = _cached_network_state(
-            inventory_df=inventory_df,
-            demand_df=demand_df,
-            facility_name=facility_name,
-            include_demo=include_demo,
-        )
-        st.session_state["rdb_network_state"] = {
-            "hospitals": base_net["hospitals"],
-            "network_df": base_net["network_df"].copy(),
-            "batches_df": base_net["batches_df"].copy(),
-        }
-        st.session_state.pop("rdb_opt_snapshot", None)
-        st.success("Demonstration network inventories and review log reset.")
-        st.rerun()
+    c_btn1, c_btn2 = st.columns([1, 1])
+    with c_btn1:
+        if st.button("🔄 Reset Demonstration Network & Decision Log", key="rdb_reset_btn", use_container_width=True):
+            clear_redistribution_decisions()
+            base_net = build_demonstration_network_state(
+                active_inventory_df=inventory_df,
+                active_demand_df=demand_df,
+                active_facility_name=facility_name,
+                include_demo_hospitals=include_demo,
+                selected_model=selected_model,
+                active_di_result=active_di_result,
+            )
+            st.session_state["rdb_network_state"] = {
+                "hospitals": base_net["hospitals"],
+                "network_df": base_net["network_df"].copy(),
+                "batches_df": base_net["batches_df"].copy(),
+            }
+            st.session_state["rdb_state_sig"] = state_sig
+            st.session_state.pop("rdb_opt_snapshot", None)
+            st.success("Demonstration network inventories and review log reset.")
+            st.rerun()
+    with c_btn2:
+        if st.button("🧮 Re-Optimize Remaining Shortages", key="rdb_reopt_btn", use_container_width=True):
+            st.session_state.pop("rdb_opt_snapshot", None)
+            st.rerun()
 
     net_state = st.session_state["rdb_network_state"]
     decisions_df = get_redistribution_decisions()
 
-    # Keep the ranked recommendations stable during Approve/Reject review so widget keys never disappear
+    # Keep ranked recommendations stable during Approve/Reject review unless user explicitly re-optimizes
     if "rdb_opt_snapshot" not in st.session_state or st.session_state.get("rdb_opt_sig") != opt_sig:
         st.session_state["rdb_opt_snapshot"] = optimize_blood_redistribution(
             network_state=net_state,
@@ -362,6 +458,14 @@ def render_smart_redistribution_page(
         st.session_state["rdb_opt_sig"] = opt_sig
 
     opt = dict(st.session_state["rdb_opt_snapshot"])
+    st.session_state["last_redistribution_summary"] = {
+        "solver_used": opt["solver_used"],
+        "total_transfers": len(opt["recommendations_df"]),
+        "total_recommended_units": opt["total_recommended_units"],
+        "total_shortage_units": opt["total_shortage_units"],
+        "shortage_coverage_pct": opt["shortage_coverage_pct"],
+    }
+
     rec_df = opt["recommendations_df"].copy()
     if not rec_df.empty:
         if decisions_df is not None and not decisions_df.empty:
@@ -447,11 +551,14 @@ def render_smart_redistribution_page(
             "Needed Group",
             "Compatibility",
             "Recommended Units",
+            "Source Available",
+            "Source Reserve",
+            "Expiry Date",
             "Shelf Life (Days)",
-            "Distance (km)",
             "Transit Time (mins)",
             "Admin Status",
         ]
+        show_cols = [c for c in show_cols if c in rec_df.columns]
         st.dataframe(rec_df[show_cols], use_container_width=True, hide_index=True)
 
         st.markdown("#### 🛡️ Administrator Review, Explanation & Approval Queue")
@@ -466,11 +573,13 @@ def render_smart_redistribution_page(
                 st.write(f"**Optimization Rationale:** {row['Recommendation Reason']}")
                 c_meta1, c_meta2, c_meta3, c_meta4 = st.columns(4)
                 c_meta1.metric("Compatibility", row["Compatibility"])
-                c_meta2.metric("Remaining Shelf Life", f"{row['Shelf Life (Days)']} days")
+                c_meta2.metric("Shelf Life / Expiry", f"{row['Shelf Life (Days)']}d ({row.get('Expiry Date', 'N/A')})")
                 c_meta3.metric("Distance / Time", f"{row['Distance (km)']} km / {row['Transit Time (mins)']}m")
                 c_meta4.metric("Route Capacity", f"{row['Route Capacity (Units)']} units")
 
-                if user_role == "Administrator":
+                if status_str == "Approved":
+                    st.success("✅ **Approved & Applied:** Demonstration network inventory and audit log have been updated.")
+                elif user_role == "Administrator":
                     note_val = st.text_input(
                         "Administrator Review Note (Optional)",
                         value=row.get("Reviewer Notes", ""),
@@ -479,34 +588,69 @@ def render_smart_redistribution_page(
                     b_app, b_rej, _ = st.columns([1, 1, 2])
                     with b_app:
                         if st.button("✅ Approve Transfer", key=f"rdb_app_{row['Transfer Key']}", type="primary", use_container_width=True):
-                            save_redistribution_decision(
-                                transfer_key=row["Transfer Key"],
-                                transfer_id=row["Transfer ID"],
-                                source_hospital=row["Source Hospital"],
-                                destination_hospital=row["Destination Hospital"],
-                                blood_group=row["Source Group"],
-                                component=row["Component"],
-                                units=int(row["Recommended Units"]),
-                                priority=row["Priority"],
-                                status="Approved",
-                                reason=row["Recommendation Reason"],
-                                notes=note_val,
-                            )
-                            # Apply demonstration stock move if not already applied
-                            if status_str != "Approved":
-                                ndf = net_state["network_df"].copy()
-                                src_m = (ndf["Hospital"] == row["Source Hospital"]) & (ndf["Blood Group"] == row["Source Group"])
-                                dst_m = (ndf["Hospital"] == row["Destination Hospital"]) & (ndf["Blood Group"] == row["Needed Group"])
+                            try:
+                                updated_net = apply_approved_transfer_to_state(
+                                    network_state=net_state,
+                                    source_hospital=row["Source Hospital"],
+                                    destination_hospital=row["Destination Hospital"],
+                                    source_group=row["Source Group"],
+                                    needed_group=row["Needed Group"],
+                                    component=row["Component"],
+                                    units=int(row["Recommended Units"]),
+                                    min_viable_shelf_days=min_shelf,
+                                )
+                                save_redistribution_decision(
+                                    transfer_key=row["Transfer Key"],
+                                    transfer_id=row["Transfer ID"],
+                                    source_hospital=row["Source Hospital"],
+                                    destination_hospital=row["Destination Hospital"],
+                                    blood_group=row["Source Group"],
+                                    component=row["Component"],
+                                    units=int(row["Recommended Units"]),
+                                    priority=row["Priority"],
+                                    status="Approved",
+                                    reason=row["Recommendation Reason"],
+                                    notes=note_val,
+                                )
+                                st.session_state["rdb_network_state"] = updated_net
+
+                                # Synchronize active facility's live dashboard inventory if involved in transfer
+                                updated_inv = st.session_state["active_inventory_df"].copy()
+                                inv_changed = False
                                 qty = int(row["Recommended Units"])
-                                if src_m.any():
-                                    ndf.loc[src_m, "Available Units"] = (ndf.loc[src_m, "Available Units"] - qty).clip(lower=0)
-                                    ndf.loc[src_m, "Surplus Units"] = (ndf.loc[src_m, "Surplus Units"] - qty).clip(lower=0)
-                                if dst_m.any():
-                                    ndf.loc[dst_m, "Available Units"] = ndf.loc[dst_m, "Available Units"] + qty
-                                    ndf.loc[dst_m, "Shortage Units"] = (ndf.loc[dst_m, "Shortage Units"] - qty).clip(lower=0)
-                                st.session_state["rdb_network_state"]["network_df"] = ndf
-                            st.success(f"Approved {row['Transfer ID']} (Demonstration stock updated; clinical release requires blood-bank verification).")
-                            st.rerun()
+                                if row["Source Hospital"] == facility_name:
+                                    cur_u = int(updated_inv.loc[updated_inv["blood_group"] == row["Source Group"], "available_units"].iloc[0])
+                                    updated_inv = update_inventory_units(
+                                        updated_inv, row["Source Group"], available_units=max(0, cur_u - qty)
+                                    )
+                                    inv_changed = True
+                                if row["Destination Hospital"] == facility_name:
+                                    cur_u = int(updated_inv.loc[updated_inv["blood_group"] == row["Needed Group"], "available_units"].iloc[0])
+                                    updated_inv = update_inventory_units(
+                                        updated_inv, row["Needed Group"], available_units=cur_u + qty
+                                    )
+                                    inv_changed = True
+                                if inv_changed:
+                                    st.session_state["active_inventory_df"] = updated_inv
+                                    st.session_state["data_modified"] = True
+                                    st.session_state["last_change_event"] = (
+                                        f"Approved transfer {row['Transfer ID']}: {qty}u {row['Source Group']} "
+                                        f"({row['Source Hospital']} -> {row['Destination Hospital']})"
+                                    )
+                                    new_sig = (
+                                        f"{facility_name}|{include_demo}|{selected_model}|"
+                                        f"{len(updated_inv)}|{int(updated_inv['available_units'].sum())}|{len(demand_df)}"
+                                    )
+                                    st.session_state["rdb_internal_sync_sig"] = new_sig
+                                    st.session_state["rdb_state_sig"] = new_sig
+                                    st.session_state["rdb_opt_sig"] = f"{new_sig}|{comp_choice}|{min_shelf}|{allow_compat}"
+
+                                st.success(
+                                    f"Approved {row['Transfer ID']} (Demonstration stock updated; clinical release requires blood-bank verification)."
+                                )
+                                st.rerun()
+                            except ValueError as err:
+                                st.error(f"⚠️ Cannot approve transfer: {err}")
                     with b_rej:
                         if st.button("❌ Reject Transfer", key=f"rdb_rej_{row['Transfer Key']}", use_container_width=True):
                             save_redistribution_decision(
@@ -539,6 +683,7 @@ def render_digital_twin_page(
     demand_df: pd.DataFrame,
     inventory_df: pd.DataFrame,
     facility_name: str,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
 ) -> None:
     """Renders Feature 3: Blood Network Digital Twin & Emergency Scenario Simulator."""
     st.subheader("🧬 Blood Network Digital Twin & Emergency Scenario Simulator (SimPy)")
@@ -560,6 +705,7 @@ def render_digital_twin_page(
             "default_affected_hospitals": 3,
             "default_disruption": "Moderate disruption",
             "default_duration_days": 14,
+            "surge_groups": {},
         },
     )
     st.caption(f"**Scenario Profile:** {preset['description']}")
@@ -608,9 +754,26 @@ def render_digital_twin_page(
             key=f"dt_dur_{selected_scen}",
         )
 
+    default_groups = list(preset.get("surge_groups", {}).keys()) or list(BLOOD_GROUPS)
+    target_groups = st.multiselect(
+        "Blood Groups Experiencing Emergency Surge",
+        options=list(BLOOD_GROUPS),
+        default=default_groups,
+        key=f"dt_groups_{selected_scen}",
+        help="Select one or multiple blood groups affected by the emergency surge.",
+    )
+    if not target_groups:
+        target_groups = list(BLOOD_GROUPS)
+
     run_clicked = st.button("🚀 Run SimPy Digital Twin Simulation (3-Strategy Comparison)", type="primary", use_container_width=True, key="dt_run_btn")
 
-    sim_sig = f"{selected_scen}|{demand_inc}|{inv_scale}|{aff_hosp}|{disruption_lvl}|{dur_days}|{facility_name}"
+    dem_sum = int(round(float(demand_df["demand_units"].sum()))) if not demand_df.empty else 0
+    inv_sum = int(inventory_df["available_units"].sum()) if not inventory_df.empty else 0
+    sim_sig = (
+        f"{selected_scen}|{demand_inc}|{inv_scale}|{aff_hosp}|{disruption_lvl}|{dur_days}|"
+        f"{','.join(sorted(target_groups))}|{facility_name}|{selected_model}|{len(demand_df)}|{dem_sum}|{inv_sum}"
+    )
+
     if run_clicked or "dt_last_result" not in st.session_state or st.session_state.get("dt_last_sig") != sim_sig:
         with st.spinner("Running SimPy discrete-event simulation across Baseline, Forecast-Based, and Optimized Redistribution..."):
             shared_net = _cached_network_state(
@@ -618,6 +781,7 @@ def render_digital_twin_page(
                 demand_df=demand_df,
                 facility_name=facility_name,
                 include_demo=True,
+                selected_model=selected_model,
             )
             dt_res = run_digital_twin_simulation(
                 scenario_name=selected_scen,
@@ -630,9 +794,17 @@ def render_digital_twin_page(
                 active_demand_df=demand_df,
                 active_facility_name=facility_name,
                 network_state=shared_net,
+                target_surge_groups=target_groups,
             )
         st.session_state["dt_last_result"] = dt_res
         st.session_state["dt_last_sig"] = sim_sig
+        st.session_state["last_simulation_summary"] = {
+            "scenario_name": selected_scen,
+            "best_strategy": dt_res["best_strategy"],
+            "baseline_pct": dt_res["strategy_results"]["Baseline"]["fulfilment_pct"],
+            "forecast_pct": dt_res["strategy_results"]["Forecast-Based"]["fulfilment_pct"],
+            "optimized_pct": dt_res["strategy_results"]["Optimized Redistribution"]["fulfilment_pct"],
+        }
         if run_clicked:
             summary_payload = {
                 s: {
@@ -753,6 +925,13 @@ def render_digital_twin_page(
 
     st.markdown("### 🧠 Strategy Performance Explanation")
     st.markdown(dt_res["explanation"])
+
+    tlog_df = dt_res.get("transfer_log_df", pd.DataFrame())
+    with st.expander(f"🚚 Simulated OR-Tools Transfer Recommendations Log ({len(tlog_df)} executed)", expanded=False):
+        if tlog_df is not None and not tlog_df.empty:
+            st.dataframe(tlog_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No inter-hospital transfers were required or feasible under this scenario's disruption & stock constraints.")
 
     with st.expander("🏥 Detailed Hospital-Wise Simulation Breakdown", expanded=False):
         st.dataframe(hosp_df, use_container_width=True, hide_index=True)

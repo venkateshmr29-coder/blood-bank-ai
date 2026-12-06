@@ -85,6 +85,17 @@ DIGITAL_TWIN_SCENARIOS: Dict[str, Dict[str, Any]] = {
         "replenish_factor": 1.0,
         "uneven_skew": True,
     },
+    "Multi-Group Broad Surge": {
+        "description": "Simultaneous inpatient & surgical demand surge across multiple ABO/Rh groups (O-, O+, A+, B+, AB+).",
+        "default_demand_increase_pct": 95,
+        "default_inventory_scale_pct": 85,
+        "default_affected_hospitals": 3,
+        "default_disruption": "Moderate disruption",
+        "default_duration_days": 14,
+        "surge_groups": {"O-": 1.45, "O+": 1.35, "A+": 1.35, "B+": 1.30, "AB+": 1.25},
+        "replenish_factor": 0.95,
+        "uneven_skew": False,
+    },
 }
 
 DISRUPTION_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -276,6 +287,7 @@ def _run_single_strategy_simpy(
     disruption_level: str,
     duration_days: int,
     scenario_meta: Dict[str, Any],
+    target_surge_groups: Optional[List[str]] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """
@@ -318,15 +330,22 @@ def _run_single_strategy_simpy(
     # Pre-generate identical shift demand arrivals across all 3 strategies
     shifts_per_day = 3  # 8-hour clinical shifts
     demand_schedule: Dict[Tuple[int, str, str], int] = {}
-    surge_groups = scenario_meta.get("surge_groups", {})
+    surge_groups = dict(scenario_meta.get("surge_groups", {}))
+    if target_surge_groups:
+        target_set = set(target_surge_groups)
+        for bg in target_set:
+            surge_groups.setdefault(bg, 1.35)
+    else:
+        target_set = set(BLOOD_GROUPS)
 
     for day in range(duration_days):
         # Trauma surges peak heavily in days 0..2 then taper
         trauma_wave = 1.35 if (day < 3 and surge_groups) else 1.0
         for h in hosp_names:
-            hosp_mult = (1.0 + demand_increase_pct / 100.0) if h in affected_set else 1.0
             for bg in BLOOD_GROUPS:
-                bg_mult = surge_groups.get(bg, 1.0) if h in affected_set else 1.0
+                apply_surge = (h in affected_set) and (bg in target_set)
+                hosp_mult = (1.0 + demand_increase_pct / 100.0) if apply_surge else 1.0
+                bg_mult = surge_groups.get(bg, 1.0) if apply_surge else 1.0
                 expected_day = base_daily_demand[h][bg] * hosp_mult * bg_mult * trauma_wave
                 day_total = int(rng.poisson(max(0.1, expected_day)))
                 # Split across 3 shifts
@@ -348,18 +367,30 @@ def _run_single_strategy_simpy(
         "units_transferred": 0,
     }
     daily_records: List[Dict[str, Any]] = []
+    transfer_log: List[Dict[str, Any]] = []
     hosp_stats = {
         h: {"demand": 0, "fulfilled": 0, "unfulfilled": 0, "expired": 0}
         for h in hosp_names
     }
 
-    def deliver_transfer(src: str, dst: str, bg: str, qty: int, transit_hours: float):
+    def deliver_transfer(src: str, dst: str, bg: str, qty: int, transit_hours: float, sim_day: int):
         """SimPy process modeling cold-chain courier delay and arrival."""
         delayed_hours = max(0.5, transit_hours * disruption["delay_mult"])
         yield env.timeout(delayed_hours)
         _add_fresh_units(cohorts[dst][bg], qty, shelf_days=22)
         stats["transfers_executed"] += 1
         stats["units_transferred"] += qty
+        transfer_log.append(
+            {
+                "Day": sim_day,
+                "Source Hospital": src,
+                "Destination Hospital": dst,
+                "Blood Group": bg,
+                "Units Transferred": qty,
+                "Base Transit (hrs)": round(transit_hours, 2),
+                "Disruption-Adjusted Transit (hrs)": round(delayed_hours, 2),
+            }
+        )
 
     def simulation_controller():
         replenish_factor = float(scenario_meta.get("replenish_factor", 1.0))
@@ -395,7 +426,7 @@ def _run_single_strategy_simpy(
                 for src, dst, bg, qty, t_hrs in planned:
                     taken, cohorts[src][bg] = _consume_fefo(cohorts[src][bg], qty)
                     if taken > 0:
-                        env.process(deliver_transfer(src, dst, bg, taken, t_hrs))
+                        env.process(deliver_transfer(src, dst, bg, taken, t_hrs, day + 1))
 
             # 2. Simulate 3 x 8-hour clinical shifts per day
             for s_idx in range(shifts_per_day):
@@ -472,7 +503,7 @@ def _run_single_strategy_simpy(
             )
 
     env.process(simulation_controller())
-    env.run(until=duration_days * 24 + 12)  # Allow final in-transit deliveries to conclude
+    env.run(until=duration_days * 24 + 24)  # Allow final in-transit deliveries to conclude
 
     remaining_total = sum(sum(cohorts[h][bg]) for h in hosp_names for bg in BLOOD_GROUPS)
     avail_total = initial_stock_total + stats["replenished_stock"]
@@ -521,6 +552,7 @@ def _run_single_strategy_simpy(
         "fulfilment_pct": fulfilment_pct,
         "daily_df": pd.DataFrame(daily_records),
         "hospital_df": pd.DataFrame(hosp_rows),
+        "transfer_log_df": pd.DataFrame(transfer_log),
     }
 
 
@@ -535,11 +567,12 @@ def run_digital_twin_simulation(
     active_demand_df: Optional[pd.DataFrame] = None,
     active_facility_name: str = "District Hospital",
     network_state: Optional[Dict[str, Any]] = None,
+    target_surge_groups: Optional[List[str]] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """
     Runs the SimPy Digital Twin across all 3 operational strategies under identical
-    demand arrivals and returns comparative KPIs, trajectories, and explanation.
+    demand arrivals and returns comparative KPIs, trajectories, transfer logs, and explanation.
     """
     scenario_meta = DIGITAL_TWIN_SCENARIOS.get(
         scenario_name,
@@ -574,6 +607,7 @@ def run_digital_twin_simulation(
             disruption_level=disruption_level,
             duration_days=duration_days,
             scenario_meta=scenario_meta,
+            target_surge_groups=target_surge_groups,
             seed=seed,
         )
         strategy_results[strat] = res
@@ -630,6 +664,7 @@ def run_digital_twin_simulation(
         "comparison_df": comparison_df,
         "daily_df": daily_df,
         "hospital_df": hospital_df,
+        "transfer_log_df": strategy_results["Optimized Redistribution"]["transfer_log_df"],
         "strategy_results": strategy_results,
         "best_strategy": best_strat,
         "explanation": explanation,
@@ -679,7 +714,7 @@ def _generate_strategy_explanation(
     if disruption_level == "Severe disruption":
         lines.append(
             f"- **Disruption Impact ({disruption_level}):** Severe transit delays (5x) and tight vehicle capacities (30%) "
-            "constrained transfer throughput during '{scenario_name}', highlighting why combining local forecast-driven "
+            f"constrained transfer throughput during '{scenario_name}', highlighting why combining local forecast-driven "
             "replenishment with selective high-priority transfers is essential."
         )
     else:

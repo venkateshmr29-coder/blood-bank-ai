@@ -7,7 +7,7 @@ inventory snapshots from CSV files or uploaded file streams.
 
 from io import StringIO
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import pandas as pd
 
 
@@ -15,6 +15,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_DIR / "data"
 DEMAND_FILE = DATA_DIR / "sample_demand_synthetic.csv"
 INVENTORY_FILE = DATA_DIR / "sample_inventory_synthetic.csv"
+VALID_BLOOD_GROUPS = ("A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-")
+VALID_BLOOD_GROUP_SET = set(VALID_BLOOD_GROUPS)
 
 # Hugging Face Real Multi-Facility Dataset Paths (electricsheepafrica/blood-bank-supply-management)
 HF_DATASETS = {
@@ -36,58 +38,189 @@ HF_DATASETS = {
 }
 
 
+def _read_csv_source(source: Union[str, Path, StringIO, bytes]) -> pd.DataFrame:
+    """Reads a CSV from a file path, StringIO, or raw bytes cleanly."""
+    if isinstance(source, bytes):
+        return pd.read_csv(StringIO(source.decode("utf-8", errors="replace")))
+    if isinstance(source, StringIO):
+        source.seek(0)
+        return pd.read_csv(source)
+    return pd.read_csv(source)
+
+
+def validate_demand_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Validates and cleans a daily demand DataFrame for:
+    - Required columns ('date', 'blood_group', 'demand_units')
+    - Missing values & invalid dates
+    - Invalid blood groups (must be in A+, A-, B+, B-, AB+, AB-, O+, O-)
+    - Non-numeric or negative demand units
+    - Duplicate (date, blood_group) records
+    - Irregular/missing calendar day intervals per blood group
+    Returns (cleaned_df, validation_report).
+    """
+    required = {"date", "blood_group", "demand_units"}
+    if not required.issubset(df.columns):
+        raise ValueError(
+            f"Demand data must contain columns: {sorted(required)}. Found: {list(df.columns)}"
+        )
+
+    raw_rows = len(df)
+    work = df.copy()
+
+    # Track missing raw fields
+    missing_values_rows = int(work[["date", "blood_group", "demand_units"]].isna().any(axis=1).sum())
+
+    # Validate dates
+    work["date"] = pd.to_datetime(work["date"], errors="coerce").dt.normalize()
+    invalid_date_rows = int(work["date"].isna().sum())
+    work = work.dropna(subset=["date"]).copy()
+
+    # Validate blood groups
+    work["blood_group"] = work["blood_group"].astype(str).str.strip().str.upper()
+    invalid_bg_mask = ~work["blood_group"].isin(VALID_BLOOD_GROUP_SET)
+    invalid_bg_examples = sorted(work.loc[invalid_bg_mask, "blood_group"].unique().tolist())[:5]
+    invalid_bg_rows = int(invalid_bg_mask.sum())
+    work = work[~invalid_bg_mask].copy()
+
+    # Validate demand_units
+    work["demand_units"] = pd.to_numeric(work["demand_units"], errors="coerce")
+    non_numeric_rows = int(work["demand_units"].isna().sum())
+    work = work.dropna(subset=["demand_units"]).copy()
+    negative_rows = int((work["demand_units"] < 0).sum())
+    work = work[work["demand_units"] >= 0].copy()
+
+    # Deduplicate (date, blood_group) keeping the latest entry
+    dup_mask = work.duplicated(subset=["date", "blood_group"], keep="last")
+    duplicate_rows = int(dup_mask.sum())
+    if duplicate_rows > 0:
+        work = work.drop_duplicates(subset=["date", "blood_group"], keep="last").copy()
+
+    work = work.sort_values(["blood_group", "date"]).reset_index(drop=True)
+
+    if work.empty:
+        raise ValueError(
+            "Demand data contains no valid non-negative rows after validating dates, "
+            "blood groups (A+, A-, B+, B-, AB+, AB-, O+, O-), and demand_units."
+        )
+
+    # Check calendar interval gaps per blood group
+    interval_gaps_by_group: Dict[str, int] = {}
+    total_missing_days = 0
+    for bg, gdf in work.groupby("blood_group"):
+        if len(gdf) >= 2:
+            span = int((gdf["date"].max() - gdf["date"].min()).days) + 1
+            missing_days = max(0, span - len(gdf))
+            if missing_days > 0:
+                interval_gaps_by_group[str(bg)] = missing_days
+                total_missing_days += missing_days
+
+    warnings_list: List[str] = []
+    if invalid_date_rows > 0:
+        warnings_list.append(f"Dropped {invalid_date_rows} row(s) with missing or invalid dates.")
+    if invalid_bg_rows > 0:
+        warnings_list.append(
+            f"Dropped {invalid_bg_rows} row(s) with invalid blood group(s): {', '.join(invalid_bg_examples)}."
+        )
+    if non_numeric_rows > 0:
+        warnings_list.append(f"Dropped {non_numeric_rows} row(s) with non-numeric demand_units.")
+    if negative_rows > 0:
+        warnings_list.append(f"Dropped {negative_rows} row(s) with negative demand_units.")
+    if duplicate_rows > 0:
+        warnings_list.append(f"Merged {duplicate_rows} duplicate (date, blood_group) record(s).")
+    if total_missing_days > 0:
+        warnings_list.append(
+            f"Detected {total_missing_days} missing calendar-day interval(s) across {len(interval_gaps_by_group)} blood group(s)."
+        )
+
+    report = {
+        "raw_rows": raw_rows,
+        "valid_rows": len(work),
+        "missing_values_rows": missing_values_rows,
+        "invalid_date_rows": invalid_date_rows,
+        "invalid_blood_group_rows": invalid_bg_rows,
+        "invalid_blood_group_examples": invalid_bg_examples,
+        "non_numeric_demand_rows": non_numeric_rows,
+        "negative_demand_rows": negative_rows,
+        "duplicate_rows_removed": duplicate_rows,
+        "total_missing_interval_days": total_missing_days,
+        "interval_gaps_by_group": interval_gaps_by_group,
+        "groups_present": sorted(work["blood_group"].unique().tolist()),
+        "warnings": warnings_list,
+        "is_clean": len(warnings_list) == 0,
+    }
+    return work, report
+
+
+def validate_and_load_demand_data(
+    source: Union[str, Path, StringIO, bytes] = DEMAND_FILE,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Loads a demand CSV source and returns (validated_df, validation_report)."""
+    raw_df = _read_csv_source(source)
+    return validate_demand_dataframe(raw_df)
+
+
 def load_demand_data(source: Union[str, Path, StringIO, bytes] = DEMAND_FILE) -> pd.DataFrame:
     """
     Loads and sanitizes daily blood demand data.
-    Validates required columns, parses dates, removes nulls/negatives, and sorts.
+    Validates required columns, parses dates, validates blood groups, removes nulls/negatives/duplicates, and sorts.
     """
-    if isinstance(source, bytes):
-        df = pd.read_csv(StringIO(source.decode("utf-8")), parse_dates=["date"])
-    elif isinstance(source, StringIO):
-        df = pd.read_csv(source, parse_dates=["date"])
-    else:
-        df = pd.read_csv(source, parse_dates=["date"])
-
-    required = {"date", "blood_group", "demand_units"}
-    if not required.issubset(df.columns):
-        raise ValueError(f"Demand data must contain columns: {sorted(required)}. Found: {list(df.columns)}")
-
-    df = df.dropna(subset=["date", "blood_group", "demand_units"]).copy()
-    df["blood_group"] = df["blood_group"].astype(str).str.strip().str.upper()
-    df["demand_units"] = pd.to_numeric(df["demand_units"], errors="coerce")
-    df = df.dropna(subset=["demand_units"])
-    df = df[df["demand_units"] >= 0].sort_values(["blood_group", "date"])
-
-    if df.empty:
-        raise ValueError("Demand data contains no valid non-negative demand rows.")
-    return df.reset_index(drop=True)
+    clean_df, _ = validate_and_load_demand_data(source)
+    return clean_df
 
 
-def load_inventory_data(source: Union[str, Path, StringIO, bytes] = INVENTORY_FILE) -> pd.DataFrame:
-    """
-    Loads and validates blood bank inventory status snapshot.
-    """
-    if isinstance(source, bytes):
-        df = pd.read_csv(StringIO(source.decode("utf-8")))
-    elif isinstance(source, StringIO):
-        df = pd.read_csv(source)
-    else:
-        df = pd.read_csv(source)
-
+def validate_and_load_inventory_data(
+    source: Union[str, Path, StringIO, bytes] = INVENTORY_FILE,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Loads and validates blood bank inventory status snapshot with quality report."""
+    raw_df = _read_csv_source(source)
     required = {
         "blood_group",
         "available_units",
         "low_stock_threshold",
         "units_expiring_soon",
     }
-    if not required.issubset(df.columns):
-        raise ValueError(f"Inventory data must contain columns: {sorted(required)}. Found: {list(df.columns)}")
+    if not required.issubset(raw_df.columns):
+        raise ValueError(
+            f"Inventory data must contain columns: {sorted(required)}. Found: {list(raw_df.columns)}"
+        )
 
+    df = raw_df.copy()
     df["blood_group"] = df["blood_group"].astype(str).str.strip().str.upper()
-    for col in ["available_units", "low_stock_threshold", "units_expiring_soon"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    invalid_bg = int((~df["blood_group"].isin(VALID_BLOOD_GROUP_SET)).sum())
+    df = df[df["blood_group"].isin(VALID_BLOOD_GROUP_SET)].copy()
 
-    return df.reset_index(drop=True)
+    dup_rows = int(df.duplicated(subset=["blood_group"], keep="last").sum())
+    if dup_rows > 0:
+        df = df.drop_duplicates(subset=["blood_group"], keep="last").copy()
+
+    neg_count = 0
+    for col in ["available_units", "low_stock_threshold", "units_expiring_soon"]:
+        num = pd.to_numeric(df[col], errors="coerce").fillna(0)
+        neg_count += int((num < 0).sum())
+        df[col] = num.clip(lower=0).astype(int)
+
+    if df.empty:
+        raise ValueError("Inventory data contains no valid blood group records.")
+
+    df = df.reset_index(drop=True)
+    report = {
+        "raw_rows": len(raw_df),
+        "valid_rows": len(df),
+        "invalid_blood_group_rows": invalid_bg,
+        "duplicate_rows_removed": dup_rows,
+        "negative_values_clamped": neg_count,
+        "expiring_exceeds_available": int((df["units_expiring_soon"] > df["available_units"]).sum()),
+    }
+    return df, report
+
+
+def load_inventory_data(source: Union[str, Path, StringIO, bytes] = INVENTORY_FILE) -> pd.DataFrame:
+    """
+    Loads and validates blood bank inventory status snapshot.
+    """
+    df, _ = validate_and_load_inventory_data(source)
+    return df
 
 
 def get_dataset_summary(df: pd.DataFrame) -> Dict[str, Any]:
@@ -252,8 +385,13 @@ def insert_or_update_demand_record(
     if isinstance(entry_date, (tuple, list)):
         entry_date = entry_date[0] if len(entry_date) > 0 else pd.Timestamp.today().date()
 
-    ts = pd.to_datetime(entry_date).normalize()
+    ts = pd.to_datetime(entry_date, errors="coerce")
+    if pd.isna(ts):
+        raise ValueError(f"Invalid date provided: {entry_date}")
+    ts = ts.normalize()
     bg = str(blood_group).strip().upper()
+    if bg not in VALID_BLOOD_GROUP_SET:
+        raise ValueError(f"Invalid blood group '{bg}'. Expected one of {VALID_BLOOD_GROUPS}.")
     units = max(0.0, float(demand_units))
 
     df_copy = df.copy()
@@ -312,10 +450,14 @@ def parse_pasted_demand_text(text: str) -> pd.DataFrame:
         parts = [p.strip() for p in line.replace("\t", ",").replace("|", ",").split(",")]
         if len(parts) >= 3:
             try:
-                dt = pd.to_datetime(parts[0]).normalize()
+                dt = pd.to_datetime(parts[0], errors="raise").normalize()
                 bg = parts[1].strip().upper()
-                u = max(0.0, float(parts[2]))
-                rows.append({"date": dt, "blood_group": bg, "demand_units": u})
+                if bg not in VALID_BLOOD_GROUP_SET:
+                    continue
+                val = float(parts[2])
+                if val < 0:
+                    continue
+                rows.append({"date": dt, "blood_group": bg, "demand_units": val})
             except Exception:
                 continue
     if not rows:
@@ -334,6 +476,8 @@ def update_inventory_units(
     Updates inventory numbers (available units, threshold, expiring) for a specific blood group.
     """
     bg = str(blood_group).strip().upper()
+    if bg not in VALID_BLOOD_GROUP_SET:
+        raise ValueError(f"Invalid blood group '{bg}'. Expected one of {VALID_BLOOD_GROUPS}.")
     df_copy = inv_df.copy()
     mask = df_copy["blood_group"] == bg
     if mask.any():

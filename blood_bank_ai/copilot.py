@@ -33,6 +33,8 @@ def ask_blood_bank_copilot(
     selected_bg: str = "A+",
     lead_time: int = 2,
     service_level: float = 0.95,
+    forecast_map: Optional[Dict[str, int]] = None,
+    horizon: int = 7,
 ) -> Dict[str, Any]:
     """
     Synthesizes real-time blood bank metrics with clinical immunohematology rules
@@ -48,7 +50,10 @@ def ask_blood_bank_copilot(
     total_expiring = sum(exp_dict.values())
 
     critical_groups = [
-        bg for bg, units in inv_dict.items() if units <= thresh_dict.get(bg, 10) or units == 0
+        bg for bg, units in inv_dict.items()
+        if units <= thresh_dict.get(bg, 10)
+        or units == 0
+        or (forecast_map is not None and units < forecast_map.get(bg, 0))
     ]
 
     # Pre-calculate donor stats
@@ -333,6 +338,11 @@ Blood components are perishable biological assets. Maximizing utilization requir
     group_inv = inv_dict.get(selected_bg, 0)
     thresh = thresh_dict.get(selected_bg, 10)
     compat = get_compatible_donors(selected_bg)
+    fc_line = ""
+    if forecast_map is not None and selected_bg in forecast_map:
+        fc_val = int(forecast_map[selected_bg])
+        net_val = group_inv - fc_val
+        fc_line = f"\n- **Projected {horizon}-Day Forecast Demand:** `{fc_val} units` (Projected Net Balance: `{net_val:+d} units`)"
 
     ans = f"""
 ### 🤖 Clinical Copilot Advisory for Blood Group {selected_bg}
@@ -341,7 +351,7 @@ Blood components are perishable biological assets. Maximizing utilization requir
 
 #### 📊 Live Status for {selected_bg}:
 - **Current On-Hand Inventory:** `{group_inv} units`
-- **Low Stock Threshold:** `{thresh} units`
+- **Low Stock Threshold:** `{thresh} units`{fc_line}
 - **Status:** `{'🚨 Critical Deficit' if group_inv <= thresh else '✅ Safe Buffer'}`
 - **Biological Compatible Donors:** `{', '.join(compat)}`
 

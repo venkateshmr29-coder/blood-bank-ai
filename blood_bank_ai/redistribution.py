@@ -155,13 +155,15 @@ def build_demonstration_network_state(
     active_demand_df: Optional[pd.DataFrame] = None,
     active_facility_name: str = "District Hospital",
     include_demo_hospitals: bool = True,
+    selected_model: str = "Weighted Ensemble (AI Stacking)",
+    active_di_result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Builds the multi-hospital network inventory & predicted-need snapshot.
     Integrates:
     - Real HF facility snapshots (National Blood Centre, District Hospital, Rural Hospital)
     - Active user-edited session inventory/demand for the selected facility
-    - Feature 1 demand forecasts (7-day projected demand per hospital/blood group)
+    - Centralized Feature 1 demand forecasts (7-day projected demand per hospital/blood group)
     - Clearly-labelled demonstration component & shelf-life batch profiles
     """
     hospitals = DEMONSTRATION_HOSPITALS if include_demo_hospitals else DEMONSTRATION_HOSPITALS[:3]
@@ -207,7 +209,12 @@ def build_demonstration_network_state(
         hname = h["name"]
         if hname in hf_cache:
             h_demand_df, h_inv_df = hf_cache[hname]
-            di_res = compute_network_demand_intelligence(h_demand_df, h_inv_df)
+            if hname == active_facility_name and active_di_result is not None:
+                di_res = active_di_result
+            else:
+                di_res = compute_network_demand_intelligence(
+                    h_demand_df, h_inv_df, selected_model=selected_model
+                )
             inv_map = h_inv_df.set_index("blood_group").to_dict(orient="index")
             for bg in BLOOD_GROUPS:
                 entry = inv_map.get(bg, {})
@@ -394,12 +401,17 @@ def optimize_blood_redistribution(
 
     surplus_cap: Dict[Tuple[str, str], int] = {}
     best_shelf_life: Dict[Tuple[str, str], int] = {}
+    best_expiry_date: Dict[Tuple[str, str], str] = {}
+    source_avail_map: Dict[Tuple[str, str], int] = {}
+    source_reserve_map: Dict[Tuple[str, str], int] = {}
     shortage_req: Dict[Tuple[str, str], int] = {}
     shortage_risk_map: Dict[Tuple[str, str], str] = {}
 
     for _, row in network_df.iterrows():
         h = row["Hospital"]
         bg = row["Blood Group"]
+        source_avail_map[(h, bg)] = int(row["Available Units"])
+        source_reserve_map[(h, bg)] = int(row["Safety Reserve"])
         raw_surplus = int(round(row["Surplus Units"] * comp_share))
         raw_shortage = int(round(row["Shortage Units"] * comp_share))
 
@@ -411,7 +423,9 @@ def optimize_blood_redistribution(
         if transferable > 0:
             surplus_cap[(h, bg)] = transferable
             # Prefer aging-but-viable batches (shortest remaining shelf life >= min_viable_shelf_days)
-            best_shelf_life[(h, bg)] = int(hb["Remaining Shelf Life (Days)"].min())
+            oldest_row = hb.sort_values("Remaining Shelf Life (Days)").iloc[0]
+            best_shelf_life[(h, bg)] = int(oldest_row["Remaining Shelf Life (Days)"])
+            best_expiry_date[(h, bg)] = str(oldest_row["Expiry Date"])
 
         if raw_shortage > 0:
             shortage_req[(h, bg)] = raw_shortage
@@ -534,6 +548,9 @@ def optimize_blood_redistribution(
                             shortage_need=shortage_req[(dst_h, dst_bg)],
                             risk_lvl=shortage_risk_map.get((dst_h, dst_bg), "Medium Risk"),
                             shelf_days=best_shelf_life.get((src_h, src_bg), min_viable_shelf_days),
+                            expiry_date=best_expiry_date.get((src_h, src_bg), ""),
+                            source_available=source_avail_map.get((src_h, src_bg), 0),
+                            source_reserve=source_reserve_map.get((src_h, src_bg), 0),
                             route=get_route_metrics(hosp_meta[src_h], hosp_meta[dst_h]),
                         )
                     )
@@ -575,6 +592,9 @@ def optimize_blood_redistribution(
                             shortage_need=req_qty,
                             risk_lvl=shortage_risk_map.get((dst_h, dst_bg), "Medium Risk"),
                             shelf_days=best_shelf_life.get((src_h, src_bg), min_viable_shelf_days),
+                            expiry_date=best_expiry_date.get((src_h, src_bg), ""),
+                            source_available=source_avail_map.get((src_h, src_bg), 0),
+                            source_reserve=source_reserve_map.get((src_h, src_bg), 0),
                             route=route,
                         )
                     )
@@ -627,6 +647,9 @@ def _format_recommendation(
     risk_lvl: str,
     shelf_days: int,
     route: Dict[str, Any],
+    expiry_date: str = "",
+    source_available: int = 0,
+    source_reserve: int = 0,
 ) -> Dict[str, Any]:
     """Formats a single ranked redistribution recommendation with a transparent rationale."""
     _, match_type = is_component_compatible(src_bg, dst_bg, component)
@@ -640,15 +663,19 @@ def _format_recommendation(
         priority = "🟡 Medium Priority"
         base_score = 100
 
+    if not expiry_date:
+        expiry_date = (datetime.now().date() + timedelta(days=int(shelf_days))).strftime("%Y-%m-%d")
+
     score = base_score + qty + (20 if match_type == "Exact Match" else 0) - route["distance_km"] * 0.2
     key_raw = f"{src_h}|{dst_h}|{src_bg}|{dst_bg}|{component}"
     t_key = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:12]
 
     reason = (
         f"{dst_h} faces a {risk_lvl} ({shortage_need}u {component} deficit for {dst_bg}). "
-        f"{src_h} holds {surplus_avail}u transferable {src_bg} surplus above safety reserve "
-        f"(remaining shelf life ~{shelf_days}d). {match_type} transfer over {route['distance_km']} km "
-        f"(~{route['transit_time_min']} mins, vehicle cap {route['capacity_units']}u)."
+        f"{src_h} holds {source_available}u {src_bg} on hand (min reserve {source_reserve}u; "
+        f"{surplus_avail}u transferable {component} surplus, shelf life ~{shelf_days}d, exp {expiry_date}). "
+        f"{match_type} transfer over {route['distance_km']} km (~{route['transit_time_min']} mins, "
+        f"vehicle cap {route['capacity_units']}u)."
     )
 
     return {
@@ -663,10 +690,129 @@ def _format_recommendation(
         "Component": component,
         "Compatibility": match_type,
         "Recommended Units": int(qty),
+        "Source Available": int(source_available),
+        "Source Reserve": int(source_reserve),
         "Shelf Life (Days)": int(shelf_days),
+        "Expiry Date": expiry_date,
         "Distance (km)": route["distance_km"],
         "Transit Time (mins)": route["transit_time_min"],
         "Route Capacity (Units)": route["capacity_units"],
         "Recommendation Reason": reason,
         "_score": score,
+    }
+
+
+def apply_approved_transfer_to_state(
+    network_state: Dict[str, Any],
+    source_hospital: str,
+    destination_hospital: str,
+    source_group: str,
+    needed_group: str,
+    component: str,
+    units: int,
+    min_viable_shelf_days: int = 3,
+) -> Dict[str, Any]:
+    """
+    Validates reserve and availability constraints before applying an administrator-approved
+    transfer to the demonstration network state and FEFO component batch ledger.
+    Raises ValueError if the transfer would breach source safety reserve or available stock.
+    """
+    qty = int(units)
+    if qty <= 0:
+        raise ValueError("Transfer quantity must be positive.")
+
+    ndf = network_state["network_df"].copy()
+    bdf = network_state["batches_df"].copy() if "batches_df" in network_state else pd.DataFrame()
+
+    src_m = (ndf["Hospital"] == source_hospital) & (ndf["Blood Group"] == source_group)
+    dst_m = (ndf["Hospital"] == destination_hospital) & (ndf["Blood Group"] == needed_group)
+
+    if not src_m.any():
+        raise ValueError(f"Source record ({source_hospital}, {source_group}) not found.")
+    if not dst_m.any():
+        raise ValueError(f"Destination record ({destination_hospital}, {needed_group}) not found.")
+
+    src_avail = int(ndf.loc[src_m, "Available Units"].iloc[0])
+    src_reserve = int(ndf.loc[src_m, "Safety Reserve"].iloc[0])
+    transferable = max(0, src_avail - src_reserve)
+    if qty > transferable:
+        raise ValueError(
+            f"Constraint violation: transferring {qty}u from {source_hospital} ({source_group}) "
+            f"would breach safety reserve ({src_reserve}u; max transferable is {transferable}u)."
+        )
+
+    # Update source & destination available stock and recalculate surplus/shortage/risk
+    new_src_avail = src_avail - qty
+    ndf.loc[src_m, "Available Units"] = new_src_avail
+    ndf.loc[src_m, "Surplus Units"] = max(0, new_src_avail - src_reserve)
+    src_pred = int(ndf.loc[src_m, "7-Day Predicted Demand"].iloc[0])
+    ndf.loc[src_m, "Shortage Units"] = max(0, max(src_reserve, src_pred) - new_src_avail)
+
+    dst_avail = int(ndf.loc[dst_m, "Available Units"].iloc[0])
+    dst_reserve = int(ndf.loc[dst_m, "Safety Reserve"].iloc[0])
+    dst_pred = int(ndf.loc[dst_m, "7-Day Predicted Demand"].iloc[0])
+    new_dst_avail = dst_avail + qty
+    ndf.loc[dst_m, "Available Units"] = new_dst_avail
+    ndf.loc[dst_m, "Surplus Units"] = max(0, new_dst_avail - dst_reserve)
+    ndf.loc[dst_m, "Shortage Units"] = max(0, max(dst_reserve, dst_pred) - new_dst_avail)
+
+    for mask, avail_val, pred_val, res_val in [
+        (src_m, new_src_avail, src_pred, src_reserve),
+        (dst_m, new_dst_avail, dst_pred, dst_reserve),
+    ]:
+        if avail_val == 0 or avail_val < pred_val * 0.5:
+            risk_lvl = "Critical Risk"
+        elif avail_val < pred_val or avail_val <= res_val:
+            risk_lvl = "High Risk"
+        elif avail_val < pred_val * 1.3:
+            risk_lvl = "Medium Risk"
+        else:
+            risk_lvl = "Low Risk"
+        ndf.loc[mask, "Shortage Risk"] = risk_lvl
+
+    # Update FEFO component batches if available
+    if not bdf.empty:
+        rem = qty
+        src_b_idx = bdf[
+            (bdf["Hospital"] == source_hospital)
+            & (bdf["Blood Group"] == source_group)
+            & (bdf["Component"] == component)
+            & (bdf["Remaining Shelf Life (Days)"] >= min_viable_shelf_days)
+        ].sort_values("Remaining Shelf Life (Days)").index
+        moved_shelf = min_viable_shelf_days
+        moved_exp = (datetime.now().date() + timedelta(days=moved_shelf)).strftime("%Y-%m-%d")
+        for idx in src_b_idx:
+            if rem <= 0:
+                break
+            b_units = int(bdf.loc[idx, "Units"])
+            take = min(rem, b_units)
+            if take > 0:
+                bdf.loc[idx, "Units"] = b_units - take
+                moved_shelf = int(bdf.loc[idx, "Remaining Shelf Life (Days)"])
+                moved_exp = str(bdf.loc[idx, "Expiry Date"])
+                rem -= take
+        bdf = bdf[bdf["Units"] > 0].reset_index(drop=True)
+        bdf = pd.concat(
+            [
+                bdf,
+                pd.DataFrame(
+                    [
+                        {
+                            "Hospital": destination_hospital,
+                            "Blood Group": needed_group,
+                            "Component": component,
+                            "Units": qty,
+                            "Remaining Shelf Life (Days)": moved_shelf,
+                            "Expiry Date": moved_exp,
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+
+    return {
+        "hospitals": network_state["hospitals"],
+        "network_df": ndf,
+        "batches_df": bdf,
     }

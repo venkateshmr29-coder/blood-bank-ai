@@ -1,44 +1,42 @@
-# 🩸 AI Blood Bank Demand Forecasting & Intelligent Management System
+# 🩸 BloodGrid AI — Intelligent Blood Bank & Emergency Coordination
 
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://venkateshmr29-coder-blood-bank-ai-app-98ipak.streamlit.app)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Tests: 42 Passed](https://img.shields.io/badge/tests-42%20passed-brightgreen.svg)](tests/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An end-to-end Machine Learning, Operations Research, and Clinical Decision Support System for Blood Banks developed for **Review 0**, Department of Computer Science & Engineering (Data Science), **Vemana Institute of Technology** (Academic Year 2026–27).
+An end-to-end Machine Learning, Mathematical Optimization, and Discrete-Event Simulation platform for blood bank demand intelligence and emergency coordination, developed for the Department of Computer Science & Engineering (Data Science), **Vemana Institute of Technology** (Academic Year 2026–27).
+
+**PREDICT → OPTIMIZE → SIMULATE**
 
 **Project Team:**
 - **Venkatesh M.R** (`1VI24CD045`)
 - **Tejas S** (`1VI24CD043`)
 - **Karthik S** (`1VI24CD018`)
 
+> **Academic Notice:** Designed for academic demonstration and research simulation. Not intended for clinical patient-care decisions. All recommendations require qualified blood-bank personnel approval.
+
 ---
 
-## 🌐 Live Web Application
+## 🌐 Live Cloud Deployment
 
-The system is deployed and publicly accessible 24/7 on Streamlit Community Cloud:
+The application is deployed on Streamlit Community Cloud:
 👉 **[https://venkateshmr29-coder-blood-bank-ai-app-98ipak.streamlit.app](https://venkateshmr29-coder-blood-bank-ai-app-98ipak.streamlit.app)**
 
 ---
 
-## 📌 Project Overview
+## 📌 System Workflow: PREDICT → OPTIMIZE → SIMULATE
 
-Blood banks continuously face the operational challenge of maintaining sufficient reserves across eight distinct blood groups (`A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`) while minimizing biological outdating and discard wastage. 
-
-This platform transitions blood bank management from reactive tracking to **proactive, AI-driven healthcare operations** by integrating:
-
-1. **Multi-Model Machine Learning Time-Series Regressors:** Evaluates and benchmarks **Linear Regression**, **Random Forest**, **Gradient Boosting**, **Ridge Regression**, and a **Weighted Stacking Ensemble (AI Stacking)** against a **7-Day Seasonal Naive Baseline** on chronological holdouts.
-2. **Real-World Healthcare Datasets:** Ingests and trains on multi-facility hospital datasets from **Hugging Face** (`electricsheepafrica/blood-bank-supply-management`) across District Hospitals, National Blood Centres, and Rural Hospitals (~30,000 facility observations).
-3. **AI Clinical Decision Support Copilot:** Offline-capable clinical decision support engine synthesizing real-time inventory levels, 7-day demand projections, biological compatibility, and donor readiness with automated SMS/alert templates.
-4. **Regional Inter-Hospital Transfer Optimizer:** Multi-facility logistics network coordinating between National, District, and Rural hospital tiers to eliminate localized stockouts via cold-chain transfers.
-5. **Disaster Surge & Mass-Casualty Incident (MCI) Triage Simulator:** Simulates acute trauma surges (highway pileups, blast incidents, dengue inpatient outbreaks) with universal donor exhaustion tracking and emergency cross-matching fallbacks.
-6. **Component Shelf-Life & FEFO (First-Expired, First-Out) Optimization:** Granular batch age cohort tracking (Platelets 5d, PRBC 42d, Whole Blood 35d, FFP 365d) with automated FEFO dispatch queues to minimize biological discard waste.
-7. **Demand Anomaly & Surge Detector:** Statistical 14-day rolling Z-score anomaly detector identifying unexpected clinical consumption spikes and intake deficits.
-8. **Automated Clinical Audit Report Generator:** 1-click comprehensive executive audit reports with facility preparedness scoring (0-100) downloadable in Markdown.
-9. **Probabilistic Inventory Optimization:** Supply Chain Safety Stock ($SS$), Reorder Point ($ROP$), Days of Supply, and 3-tier Stock-Risk classification (**Normal**, **Low**, **Critical**).
-10. **Clinical Immunohematology & Surge Allocation:** Standard $8 \times 8$ ABO and Rh D compatibility matrices with dynamic emergency shortage allocation simulators.
-
-> **Academic & Simulation Notice:** This application is an academic mini-project prototype developed for coursework evaluation and research demonstration. It is not an approved medical device or clinical system.
+1. **PREDICT (AI Demand Intelligence & Forecasting):**
+   - Validates and ingests multi-facility Hugging Face demand datasets (`electricsheepafrica/blood-bank-supply-management`), synthetic benchmark series, or custom uploaded CSVs (`date`, `blood_group`, `demand_units`).
+   - Uses strict leak-free lag/calendar feature engineering and chronological **Train / Validation / Held-Out Test** splitting (65% / 15% / 20%).
+   - Benchmarks **XGBoost** (with transparent `GradientBoostingRegressor` fallback if OpenMP is unavailable locally), **Gradient Boosting**, **Random Forest**, **Ridge Regression**, **Linear Regression**, **Weighted Ensemble (AI Stacking)** (weights learned strictly on the validation split), and a **7-Day Seasonal Naive** baseline.
+   - Generates centralized 1–30 day forecasts (supporting 7-, 14-, and 30-day horizons) across all 8 blood groups (`A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`), confidence intervals, rolling Z-score demand anomalies, and 4-tier shortage risk classifications (**Low Risk**, **Medium Risk**, **High Risk**, **Critical Risk**).
+2. **OPTIMIZE (Safety Stock, ROP & Google OR-Tools Redistribution):**
+   - Computes probabilistic Safety Stock ($SS = Z \cdot \sigma_D \cdot \sqrt{L}$) and Reorder Point ($ROP = \bar{D} \cdot L + SS$).
+   - Uses **Google OR-Tools (CBC MILP)** to compute constraint-respecting inter-hospital transfers across components (`PRBC`, `Whole Blood`, `Platelets`, `FFP`), accounting for ABO/Rh compatibility, minimum safety reserves, remaining batch shelf life & expiry dates, road distance, transit time, and vehicle capacities—with administrator Approve/Reject controls, inventory synchronization, and SQLite audit logging.
+3. **SIMULATE (SimPy Blood Network Digital Twin & MCI Triage):**
+   - Runs a discrete-event **SimPy** digital twin comparing **Baseline**, **Forecast-Based**, and **Optimized Redistribution** across 6 configurable emergency scenarios (Accident/Trauma Surge, Multi-Hospital Simultaneous Shortage, Transportation Disruption, Reduced Blood Availability, Uneven Inventory Distribution, and Multi-Group Broad Surge).
+   - Tracks demand generated, available stock, fulfilled/unfulfilled units, shortage duration, biological expiry losses, and executed OR-Tools transfers.
 
 ---
 
@@ -46,57 +44,75 @@ This platform transitions blood bank management from reactive tracking to **proa
 
 ```text
 blood_bank_ai_mini_project/
-├── app.py                             # Main Streamlit application entry point
-├── blood_bank_ai/                     # Core application package
+├── app.py                              # Main Streamlit entry point
+├── requirements.txt                    # Python dependencies
+├── packages.txt                        # System runtime dependencies (libgomp1 for XGBoost)
+├── blood_bank_ai/
 │   ├── __init__.py
-│   ├── dashboard.py                   # 12-Tab interactive Streamlit UI
-│   ├── copilot.py                     # AI Clinical Decision Support Copilot
-│   ├── network.py                     # Inter-hospital supply chain & transfer optimizer
-│   ├── disaster.py                    # Disaster Surge & MCI triage simulator
-│   ├── spoilage.py                    # Component shelf-life & FEFO waste mitigation
-│   ├── report.py                      # Automated clinical executive audit report generator
-│   ├── data.py                        # Hugging Face ingestion, schemas, and profiling
-│   ├── forecasting.py                 # Time-series features, ML regressors, and bounds
-│   ├── inventory.py                   # Safety Stock (SS) & Reorder Point (ROP) math
-│   └── compatibility.py               # ABO/Rh D compatibility & emergency substitution
-├── data/                              # Datasets (HF real-world + synthetic benchmark)
-│   ├── hf_district_daily_demand.csv
-│   ├── hf_district_inventory.csv
-│   ├── hf_national_daily_demand.csv
-│   ├── hf_national_inventory.csv
-│   ├── hf_rural_daily_demand.csv
-│   ├── hf_rural_inventory.csv
-│   ├── sample_demand_synthetic.csv
-│   └── sample_inventory_synthetic.csv
-├── tests/                             # Comprehensive test suite (42 unit tests)
-│   ├── test_copilot.py
-│   ├── test_network.py
-│   ├── test_disaster.py
-│   ├── test_spoilage.py
-│   ├── test_report.py
-│   ├── test_compatibility.py
-│   ├── test_data.py
-│   ├── test_forecasting.py
-│   └── test_inventory.py
-├── .streamlit/
-│   └── config.toml                    # Server and browser configuration
-├── .gitignore
-├── requirements.txt
-└── README.md
+│   ├── pipeline.py                     # Centralized cross-module data, forecast & risk pipeline
+│   ├── dashboard.py                    # 15-Tab interactive Streamlit UI
+│   ├── advanced_views.py               # Views for Demand Intelligence, OR-Tools Redistribution, SimPy Digital Twin
+│   ├── data.py                         # CSV/HF ingestion, validation reports, live editing helpers
+│   ├── forecasting.py                  # Leak-free features, Train/Val/Test split, ML & Weighted Ensemble
+│   ├── demand_intelligence.py          # 7/14/30-day shortage prediction & 4-tier risk explanation
+│   ├── redistribution.py               # Google OR-Tools MILP optimizer & constraint-checked transfer execution
+│   ├── digital_twin.py                 # SimPy discrete-event 3-strategy emergency simulation
+│   ├── inventory.py                    # Safety Stock (SS), Reorder Point (ROP), and assumptions
+│   ├── compatibility.py                # 8x8 ABO/Rh D & plasma compatibility + emergency fallback
+│   ├── network.py                      # Regional 3-tier HF facility comparison & transfer helpers
+│   ├── disaster.py                     # Mass-Casualty Incident (MCI) triage simulator
+│   ├── spoilage.py                     # Component shelf-life cohorts & FEFO dispatch planner
+│   ├── copilot.py                      # Offline clinical operational decision assistant
+│   ├── report.py                       # Consolidated Markdown clinical audit report generator
+│   └── db.py                           # SQLite persistence for transfer decisions, runs & audit logs
+├── data/                               # HF facility datasets + synthetic benchmark CSVs
+├── tests/                              # Unit, integration, edge-case & Streamlit AppTest suite
+└── .streamlit/config.toml              # Streamlit server configuration
 ```
 
 ---
 
-## 🚀 Quickstart & Setup
+## 📊 15 Dashboard Modules
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/venkateshmr29-coder/blood-bank-ai.git
-cd blood-bank-ai
-```
+1. **⚡ Live Data Studio & Instant AI Output:** 1-click multi-group intake, single-record insert, CSV batch paste, interactive spreadsheet editor, stock adjuster, and what-if sandbox synchronized in real time.
+2. **🩺 Executive Dashboard & Audit Report:** Unified stock, forecast demand, projected net balance (`Available Stock - Forecast Demand`), facility preparedness score (0–100), and downloadable Markdown audit report.
+3. **🧠 AI Demand Intelligence:** 7-, 14-, and 30-day forecasts across all 8 blood groups, shortage warning cards, confidence intervals, feature drivers, demand anomalies, and chronological validation benchmarks.
+4. **🚚 Smart Inventory Redistribution:** Google OR-Tools MILP inter-hospital transfer optimizer with ABO/Rh compatibility, batch expiry & shelf-life filtering, reserve protection, Approve/Reject workflow, and SQLite audit log.
+5. **🧬 Blood Network Digital Twin:** SimPy discrete-event emergency scenario simulator comparing Baseline vs Forecast-Based vs Optimized Redistribution with configurable surge, stock, disruption, duration, and target blood groups.
+6. **🤖 AI Clinical Decision Copilot:** Offline clinical operational assistant for stockout triage, O− conservation protocols, donor mobilization SMS templates, and shift briefings.
+7. **🔮 AI Demand Forecasting & Anomalies:** Historical moving averages, chronological held-out test backtesting, forward forecasts with confidence intervals, XAI feature importances, and Z-score anomaly detection.
+8. **🌐 Inter-Hospital Network Rebalancing:** Cross-facility comparison across National Blood Centre, District Hospital, and Rural Hospital tiers.
+9. **🚨 Disaster Surge & MCI Simulator:** Mass-casualty stress testing with universal donor depletion tracking and emergency checklists.
+10. **⏳ FEFO & Component Spoilage Planner:** Batch age cohort breakdown, 3-day outdating risk matrix, and FEFO dispatch simulator.
+11. **📊 Exploratory Data Analysis (EDA):** Blood-group demand distributions, day-of-week seasonality, and longitudinal monthly trends.
+12. **📦 Safety Stock & ROP Planner:** Probabilistic $SS$ and $ROP$ calculations with documented formulas, assumptions, and non-clinical planning notice.
+13. **🩸 Emergency Allocation Matrix:** $8 \times 8$ ABO/Rh D compatibility matrix and emergency cross-match simulator.
+14. **🏥 Hospital Requests & Donor Operations:** Clinical request tracking with inventory deduction and synthetic demonstration donor registry (90-day cooldown).
+15. **📑 Multi-Group Benchmark:** Train vs Held-Out Test comparative scorecard across all 8 blood groups and candidate models.
 
-### 2. Set Up Virtual Environment
-On macOS / Linux:
+---
+
+## 📈 Sample Evaluation Results (Hugging Face District Hospital — `A+`)
+
+Evaluated strictly on chronological **Train (940 rows: 2021-01-15 → 2023-08-12) / Validation (217 rows: 2023-08-13 → 2024-03-16) / Held-Out Test (290 rows: 2024-03-17 → 2024-12-31)** splits:
+
+| Model | Train MAE | Train $R^2$ | Test MAE | Test RMSE | Test MAPE (%) | Test $R^2$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **7-day seasonal naive** | 10.838 | 0.614 | 11.559 | 14.935 | 13.70% | 0.191 |
+| **Linear Regression** | 8.034 | 0.803 | 9.039 | 11.335 | 10.53% | 0.534 |
+| **Ridge Regression** | 8.034 | 0.803 | 9.039 | 11.335 | 10.53% | 0.534 |
+| **Random Forest** | 3.981 | 0.945 | 9.489 | 11.949 | 10.86% | 0.482 |
+| **Gradient Boosting** | 7.477 | 0.830 | 9.112 | 11.477 | 10.47% | 0.522 |
+| **XGBoost (or GB Fallback)** | 6.803 | 0.862 | 8.874 | 11.313 | 10.20% | 0.536 |
+| **Weighted Ensemble (AI Stacking)** | 6.387 | 0.874 | 8.886 | **11.257** | 10.23% | **0.541** |
+
+*(Note: When running on macOS without an OpenMP runtime (`libomp.dylib`), XGBoost transparently falls back to `GradientBoostingRegressor` and reports `XGBoost (GB Fallback)`; on Linux/Streamlit Cloud with `libgomp1`, native `xgboost.XGBRegressor` executes.)*
+
+---
+
+## 🚀 Quickstart & Testing
+
+### 1. Set Up Virtual Environment
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -104,70 +120,16 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-On Windows (PowerShell):
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-### 3. Run the Comprehensive Unit Test Suite
+### 2. Run the Full Test Suite
 ```bash
 python -m unittest discover -s tests -v
 ```
-*(All 42 unit tests pass cleanly).*
 
-### 4. Launch the Streamlit Dashboard Locally
+### 3. Launch the Streamlit Application Locally
 ```bash
 streamlit run app.py
 ```
 Open [http://localhost:8501](http://localhost:8501) in your browser.
-
----
-
-## 📊 Dashboard Modules & Advanced Features
-
-The platform is structured into 12 dedicated interactive presentation tabs:
-
-1. **⚡ Live Data Studio & Instant AI Output (Real-Time Ingestion):** Side-by-side interactive studio where users can insert new daily records, edit data via an interactive spreadsheet table (`st.data_editor`), adjust facility stock, or test stress scenarios. **All AI forecasts, safety stock thresholds, ROP, and risk alerts update simultaneously in real time on the same screen.**
-2. **🩺 Executive Dashboard & Clinical Audit Report:** Top Expected Results banner (A+, B+, O-, AB+), real-time stock levels with `Normal`, `Low`, and `Critical` indicators, inline stock adjuster, component shelf-life guidelines, and **1-click Executive Clinical Operational Audit Report Generator** with facility readiness scoring (0-100).
-3. **🤖 AI Clinical Decision Support Copilot:** Conversational clinical operational intelligence answering critical stockout questions, drafting emergency donor mobilization SMS broadcasts, and generating morning executive rounds briefings.
-4. **🔮 AI Demand Forecasting & Anomaly Detection:** Multi-step recursive forecasts with analytical confidence intervals, **AI Top Recommended Model** indicator, **Weighted Stacking Ensemble Regressor**, Explainable AI (XAI) feature importances, and statistical rolling Z-score demand anomaly detection.
-5. **🌐 Regional Inter-Hospital Network Rebalancing:** Multi-facility logistics optimizer matching surplus at National Blood Centre with deficits at District and Rural hospitals. Generates transit routing, cold-chain specifications (2°C to 6°C), and 1-click transfer dispatch.
-6. **🚨 Disaster Surge & Mass-Casualty Incident (MCI) Simulator:** Stress-tests blood bank resilience against mass-casualty scenarios (Highway Multi-Vehicle Crash, Dengue Epidemic, Code Black Blast Incident). Calculates universal O- exhaustion, operational runway in hours, and emergency action directives.
-7. **⏳ FEFO & Component Spoilage Planner:** Component perishability modeling (Platelets 5d, PRBC 42d, FFP 365d), batch age distribution cohorts (Critical, Aging, Prime, Fresh), 3-day outdating risk matrix, and interactive FEFO order dispatch simulator.
-8. **📊 Exploratory Data Analysis (EDA):** Blood-group demand distribution boxplots, day-of-week seasonality, and longitudinal monthly demand patterns.
-9. **📦 Safety Stock & ROP Planner:** Mathematical supply chain formulas:
-   $$SS = Z \times \sigma_D \times \sqrt{L}$$
-   $$ROP = (\bar{D} \times L) + SS$$
-10. **🩸 Emergency Cross-Matching & Allocation Matrix:** $8 \times 8$ Red Blood Cell and Plasma compatibility matrices with emergency trauma surge allocation simulator.
-11. **🏥 Hospital Requests & Donor Operations:** Interactive clinical hospital request dispatcher with real-time inventory deduction/allocation and centralized donor registry tracking 90-day donation cooldown intervals.
-12. **📑 Multi-Group Benchmark:** Unified comparative performance scorecard across all 8 blood groups and 6 candidate models.
-
----
-
-## 📈 Model Performance on Hugging Face Data
-
-Evaluated on chronological 80/20 holdout splits:
-
-| Model | Architecture | MAE (units/day) | RMSE (units/day) | $R^2$ Score |
-| :--- | :--- | :---: | :---: | :---: |
-| **7-Day Seasonal Naive** | Baseline Heuristic | 11.93 | 15.28 | 0.14 |
-| **Linear Regression** | Ordinary Least Squares | 9.32 | 11.81 | 0.49 |
-| **Ridge Regression** | L2 Regularized Linear | 9.32 | 11.81 | 0.49 |
-| **Random Forest** | 100 Trees Ensemble | 9.72 | 12.48 | 0.43 |
-| **Gradient Boosting** | Sequential Shallow Trees | 8.94 | 11.58 | 0.51 |
-| **Weighted Ensemble (AI Stacking)** | Inverse-RMSE Stacked Trees + Ridge | **8.81** | **11.42** | **0.53** |
-
----
-
-## 🌐 Live Cloud Deployment
-
-The live web application is hosted at:  
-👉 **`https://venkateshmr29-coder-blood-bank-ai-app-98ipak.streamlit.app`**
-
-Automatic continuous deployment is enabled via GitHub integration on `main` branch.
 
 ---
 
